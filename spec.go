@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"golang.org/x/mod/module"
 )
 
 type specAssetFiles struct {
@@ -146,6 +148,17 @@ func writeSpec(dir, gopkg, openRuyiSrc, openRuyiLib, openRuyiProgram, version st
 	sourceModulePath := u.modulePath
 	if sourceModulePath == "" {
 		sourceModulePath = gopkg
+	}
+	if u.importPath != "" {
+		repoPath, _, _ := module.SplitPathVersion(sourceModulePath)
+		switch {
+		case u.importPath != sourceModulePath:
+			// The module proxy rejects forks whose go.mod declares another path.
+			sourceModulePath = ""
+		case u.repoURL != gitCloneURLFromRepoURL("https://"+repoPath):
+			// -repo_url points to another repository than the module path.
+			sourceModulePath = ""
+		}
 	}
 	sourceURL, err := u.sourceURLForSpec(sourceModulePath)
 	if err != nil {

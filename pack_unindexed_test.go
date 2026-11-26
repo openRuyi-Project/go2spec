@@ -81,6 +81,51 @@ func TestReadSpecMetadataLocal(t *testing.T) {
 	}
 }
 
+func TestPackExplicitRepoURLOnUnsupportedHosterSkipsModuleProxy(t *testing.T) {
+	const original = "github.com/go2spec-fixtures/sdk"
+	const customRepo = "https://git.example.org/me/sdk"
+	// The fork keeps the requested module path, so the module proxy would serve
+	// the original module instead of the repository selected by -repo_url.
+	repo, _ := createTestGitRepo(t, map[string]string{
+		"go.mod":    "module " + original + "\n\ngo 1.18\n",
+		"sdk.go":    "package sdk\n",
+		"LICENSE":   "MIT\n",
+		"README.md": "Fork on a self-hosted Git server.\n",
+	}, "v1.0.0")
+	installGitInsteadOfWrapper(t, customRepo, repo)
+
+	oldHTTPClient := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+	})}
+	t.Cleanup(func() { http.DefaultClient = oldHTTPClient })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected pkgsite request when -repo_url is set: %s", r.URL)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	oldBase, oldClient, oldCache := pkgsiteAPIBase, pkgsiteHTTPClient, pkgsiteInfoCache
+	pkgsiteAPIBase, pkgsiteHTTPClient, pkgsiteInfoCache = srv.URL, srv.Client(), make(map[string]*pkgsiteInfo)
+	t.Cleanup(func() {
+		pkgsiteAPIBase, pkgsiteHTTPClient, pkgsiteInfoCache = oldBase, oldClient, oldCache
+	})
+
+	t.Chdir(t.TempDir())
+	if code := mainPack([]string{"-type", "library", "-repo_url", customRepo, original + "@v1.0.0"}, nil); code != 0 {
+		t.Fatalf("mainPack() = %d, want 0", code)
+	}
+	const rpmName = "go-github-go2spec-fixtures-sdk"
+	data, err := os.ReadFile(filepath.Join(rpmName, rpmName+".spec"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := string(data)
+	if strings.Contains(spec, "proxy.golang.org") || !strings.Contains(spec, "Source0:        TODO\n") {
+		t.Fatalf("Source0 must not fall back to the module proxy for -repo_url:\n%s", spec)
+	}
+}
+
 func TestValidateRepoURL(t *testing.T) {
 	for _, valid := range []string{
 		"https://github.com/yeongaori/discordgo-fork",
