@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -39,25 +40,26 @@ const (
 type upstream struct {
 	repoURL      string
 	modulePath   string
-	importPath   string        // module directive from source when it differs or pkgsite cannot locate it
-	metadata     *specMetadata // metadata read from local source checkout when pkgsite is not used
-	tarPath      string        // path to the downloaded or generated orig tarball tempfile
-	compression  string        // compression method, either "gz" or "xz"
-	version      string        // upstream version number, e.g. 0.0~git20180204.1d24609
-	commitID     string        // full commit hash for commit-pinned snapshot builds
-	tag          string        // Latest upstream tag, if any
-	commitIsh    string        // commit-ish corresponding to upstream version to be packaged
-	remote       string        // git remote, set to short hostname if upstream git history is included
-	firstMain    string        // import path of the first main package within repo, if any
-	packageName  string        // package name from pkgsite or the downloaded source
-	vendorDirs   []string      // all vendor sub directories, relative to the repo directory
-	repoDeps     []string      // all non-stdlib imports needed for build or tests
-	repoRunDeps  []string      // non-stdlib imports needed by normal builds, excluding test-only imports
-	repoTestDeps []string      // non-stdlib imports needed only by tests
-	hasGodeps    bool          // whether the Godeps/_workspace directory exists
-	hasRelease   bool          // whether any release tags exist, for debian/watch
-	isRelease    bool          // whether what we end up packaging is a tagged release
-	sha256       string        // SHA256 checksum of the source tarball
+	importPath   string          // module directive from source when it differs or pkgsite cannot locate it
+	metadata     *specMetadata   // metadata read from local source checkout when pkgsite is not used
+	tarPath      string          // path to the downloaded or generated orig tarball tempfile
+	compression  string          // compression method, either "gz" or "xz"
+	version      string          // upstream version number, e.g. 0.0~git20180204.1d24609
+	commitID     string          // full commit hash for commit-pinned snapshot builds
+	tag          string          // Latest upstream tag, if any
+	commitIsh    string          // commit-ish corresponding to upstream version to be packaged
+	remote       string          // git remote, set to short hostname if upstream git history is included
+	firstMain    string          // import path of the first main package within repo, if any
+	packageName  string          // package name from pkgsite or the downloaded source
+	vendorDirs   []string        // all vendor sub directories, relative to the repo directory
+	repoDeps     []string        // all non-stdlib imports needed for build or tests
+	repoRunDeps  []string        // non-stdlib imports needed by normal builds, excluding test-only imports
+	repoTestDeps []string        // non-stdlib imports needed only by tests
+	exactModules map[string]bool // resolved module capability paths preserved verbatim in RPM deps
+	hasGodeps    bool            // whether the Godeps/_workspace directory exists
+	hasRelease   bool            // whether any release tags exist, for debian/watch
+	isRelease    bool            // whether what we end up packaging is a tagged release
+	sha256       string          // SHA256 checksum of the source tarball
 }
 
 var errUnsupportedHoster = errors.New("unsupported hoster")
@@ -616,6 +618,9 @@ func (u *upstream) findMains(gopath, repo string) error {
 type goListPackage struct {
 	ImportPath   string
 	Name         string
+	Match        []string
+	ForTest      string
+	Module       *goListModule
 	Imports      []string
 	TestImports  []string
 	XTestImports []string
@@ -681,13 +686,31 @@ func (u *upstream) setRepoDependencies(runtimeDeps, testDeps map[string]bool) {
 func (u *upstream) findDependencies(gopath, repo string) error {
 	log.Printf("Determining dependencies\n")
 
+	repoDir := filepath.Join(gopath, "src", repo)
 	pattern, importPath := repo, repo
 	if u.importPath != "" {
 		pattern, importPath = ".", u.importPath
 	}
-	cmd := exec.Command("go", "list", "-e", "-json", pattern+"/...")
-	cmd.Dir = filepath.Join(gopath, "src", repo)
-	cmd.Env = passthroughEnv()
+	replaces, err := loadModuleReplacements(repoDir, importPath)
+	if err != nil {
+		return err
+	}
+
+	args := []string{"list", "-e", "-json"}
+	env := passthroughEnv()
+	dependencyRoot := importPath
+	if replaces != nil {
+		args = []string{"list", "-e", "-deps", "-test", "-json"}
+		// Use the same workspace settings as loadModuleReplacements, so that a
+		// go.work cannot select other replacements for package discovery.
+		env = moduleGraphEnv()
+		// With ownership information, a nested module can be distinguished from
+		// a package in the root module even if both share its import path prefix.
+		dependencyRoot = ""
+	}
+	cmd := exec.Command("go", append(args, pattern+"/...")...)
+	cmd.Dir = repoDir
+	cmd.Env = env
 	cmd.Stderr = os.Stderr
 
 	out, err := cmd.Output()
@@ -695,9 +718,9 @@ func (u *upstream) findDependencies(gopath, repo string) error {
 		log.Println("WARNING: In findDependencies:", fmt.Errorf("%q: %w", cmd.Args, err))
 		// See https://bugs.debian.org/992610
 		log.Printf("Retrying without appending \"/...\" to repo")
-		cmd = exec.Command("go", "list", "-e", "-json", pattern)
-		cmd.Dir = filepath.Join(gopath, "src", repo)
-		cmd.Env = passthroughEnv()
+		cmd = exec.Command("go", append(args, pattern)...)
+		cmd.Dir = repoDir
+		cmd.Env = env
 		cmd.Stderr = os.Stderr
 		out, err = cmd.Output()
 		if err != nil {
@@ -707,7 +730,8 @@ func (u *upstream) findDependencies(gopath, repo string) error {
 
 	runtimeDeps := make(map[string]bool)
 	testDeps := make(map[string]bool)
-	dec := json.NewDecoder(strings.NewReader(string(out)))
+	packageOwners := make(map[string]string)
+	dec := json.NewDecoder(bytes.NewReader(out))
 	for {
 		var pkg goListPackage
 		err := dec.Decode(&pkg)
@@ -717,15 +741,25 @@ func (u *upstream) findDependencies(gopath, repo string) error {
 		if err != nil {
 			return fmt.Errorf("decode go list dependency output: %w", err)
 		}
+		if replaces != nil {
+			if pkg.Module != nil && pkg.ImportPath != "" {
+				packageOwners[moduleSelectionCanonicalImportPath(pkg.ImportPath)] = pkg.Module.Path
+			}
+			// Only collect direct imports from the original packages matched by
+			// the pattern. Dependency and test variants are for ownership lookup.
+			if len(pkg.Match) == 0 || pkg.ForTest != "" {
+				continue
+			}
+		}
 		if pkg.Error != nil && pkg.Error.Err != "" {
 			log.Printf("WARNING: go list reported package load error for %q: %s\n", pkg.ImportPath, pkg.Error.Err)
 		}
 		if u.importPath != "" && pkg.ImportPath == u.importPath {
 			u.packageName = pkg.Name
 		}
-		addGoDependencies(runtimeDeps, importPath, pkg.Imports)
-		addGoDependencies(testDeps, importPath, pkg.TestImports)
-		addGoDependencies(testDeps, importPath, pkg.XTestImports)
+		addGoDependencies(runtimeDeps, dependencyRoot, pkg.Imports)
+		addGoDependencies(testDeps, dependencyRoot, pkg.TestImports)
+		addGoDependencies(testDeps, dependencyRoot, pkg.XTestImports)
 	}
 
 	if len(runtimeDeps) == 0 && len(testDeps) == 0 {
@@ -745,6 +779,16 @@ func (u *upstream) findDependencies(gopath, repo string) error {
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		delete(runtimeDeps, line)
 		delete(testDeps, line)
+	}
+
+	if replaces != nil {
+		u.exactModules = make(map[string]bool)
+		if err := replaces.applyToDependencies(runtimeDeps, packageOwners, importPath, u.exactModules); err != nil {
+			return err
+		}
+		if err := replaces.applyToDependencies(testDeps, packageOwners, importPath, u.exactModules); err != nil {
+			return err
+		}
 	}
 
 	u.setRepoDependencies(runtimeDeps, testDeps)

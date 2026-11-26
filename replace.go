@@ -1,0 +1,175 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/module"
+)
+
+type goListModule struct {
+	Path    string        `json:"Path"`
+	Version string        `json:"Version"`
+	Main    bool          `json:"Main"`
+	Replace *goListModule `json:"Replace"`
+}
+
+// moduleGraphEnv disables workspace mode so a committed go.work does not turn
+// in-repository replaced modules into main modules.
+func moduleGraphEnv() []string {
+	return append(passthroughEnv(), "GOWORK=off")
+}
+
+type moduleReplacements struct {
+	replacements     map[string]string // supported replacement target module paths
+	unsupported      map[string]error  // why a replacement cannot be represented
+	replacementPaths []string          // paths that may affect packages with unknown ownership
+}
+
+// loadModuleReplacements resolves the active replace directives of the go.mod
+// in repoDir against the module graph when that go.mod declares modulePath and
+// contains replace directives. Otherwise, including when go.mod is missing, it
+// returns (nil, nil).
+func loadModuleReplacements(repoDir, modulePath string) (*moduleReplacements, error) {
+	gomodPath := filepath.Join(repoDir, "go.mod")
+	data, err := os.ReadFile(gomodPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read go.mod: %w", err)
+	}
+	gomod, err := modfile.Parse(gomodPath, data, nil)
+	if err != nil {
+		return nil, fmt.Errorf("parse go.mod: %w", err)
+	}
+	if len(gomod.Replace) == 0 {
+		return nil, nil
+	}
+	if gomod.Module == nil || gomod.Module.Mod.Path != modulePath {
+		log.Printf("WARNING: go.mod in repository root declares module %q, not %q; skipping replace resolution", modfile.ModulePath(data), modulePath)
+		return nil, nil
+	}
+
+	cmd := exec.Command("go", "list", "-e", "-m", "-mod=readonly", "-json", "all")
+	cmd.Dir = repoDir
+	cmd.Env = moduleGraphEnv()
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("resolve module replacements: %w", err)
+	}
+
+	g := &moduleReplacements{
+		replacements: make(map[string]string),
+		unsupported:  make(map[string]error),
+	}
+	selected := make(map[string]bool)
+	dec := json.NewDecoder(bytes.NewReader(out))
+	// 循环 decode go list 的输出直到结束
+	for {
+		var mod goListModule
+		err := dec.Decode(&mod)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode go list -m output: %w", err)
+		}
+		if mod.Main {
+			continue
+		}
+		selected[mod.Path] = true
+		// A version-only replacement (X => X vN) is kept as well, so that the
+		// module keeps its own exact capability.
+		if mod.Replace == nil {
+			continue
+		}
+		g.replacementPaths = append(g.replacementPaths, mod.Path)
+		if mod.Replace.Version == "" {
+			g.unsupported[mod.Path] = fmt.Errorf("unsupported replace %s => %s: local path replacements are not supported", mod.Path, mod.Replace.Path)
+			continue
+		}
+		if err := module.Check(mod.Replace.Path, mod.Replace.Version); err != nil || module.CanonicalVersion(mod.Replace.Version) != mod.Replace.Version {
+			g.unsupported[mod.Path] = fmt.Errorf("unsupported replace %s => %s@%s: target must be a valid module with a canonical fixed version", mod.Path, mod.Replace.Path, mod.Replace.Version)
+			continue
+		}
+		g.replacements[mod.Path] = mod.Replace.Path
+	}
+
+	for _, r := range gomod.Replace {
+		if !selected[r.Old.Path] && !slices.Contains(g.replacementPaths, r.Old.Path) {
+			g.replacementPaths = append(g.replacementPaths, r.Old.Path)
+		}
+	}
+	return g, nil
+}
+
+// hasReplacedAncestor reports whether a module whose path is a prefix of
+// modPath is replaced. A nested module below it is released on its own, so its
+// capability must not be truncated to the replaced parent path.
+func (g *moduleReplacements) hasReplacedAncestor(modPath string) bool {
+	for oldMod := range g.replacements {
+		if strings.HasPrefix(modPath, oldMod+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// applyToDependencies maps imported packages owned by replaced modules to the
+// replacement module paths and records them in exactModules. It fails when a
+// package may be replaced but cannot be mapped.
+func (g *moduleReplacements) applyToDependencies(deps map[string]bool, packageOwners map[string]string, root string, exactModules map[string]bool) error {
+	if len(deps) == 0 {
+		return nil
+	}
+	mapped := make(map[string]bool, len(deps))
+	for dep := range deps {
+		dep = moduleSelectionCanonicalImportPath(dep)
+		owner := packageOwners[dep]
+		if owner == root {
+			continue
+		}
+		if owner != "" {
+			if err := g.unsupported[owner]; err != nil {
+				return fmt.Errorf("imported package %q: %w", dep, err)
+			}
+			if repl, ok := g.replacements[owner]; ok {
+				mapped[repl] = true
+				exactModules[repl] = true
+				continue
+			}
+			if g.hasReplacedAncestor(owner) {
+				mapped[owner] = true
+				exactModules[owner] = true
+				continue
+			}
+		} else {
+			for _, rPath := range g.replacementPaths {
+				if importWithin(dep, rPath) {
+					return fmt.Errorf("cannot determine module ownership of imported package %q to apply replace for %q", dep, rPath)
+				}
+			}
+		}
+		if !shouldIgnoreGoDependency(dep, root) {
+			mapped[dep] = true
+		}
+	}
+	clear(deps)
+	for dep := range mapped {
+		deps[dep] = true
+	}
+	return nil
+}
