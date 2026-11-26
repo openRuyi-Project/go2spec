@@ -197,6 +197,34 @@ func TestPackForkWithoutCustomProvidesUsesGoModImportPath(t *testing.T) {
 	}
 }
 
+func TestGitFallbackRejectsNestedModuleBelowRepositoryRoot(t *testing.T) {
+	const root = "github.com/go2spec-fixtures/mono"
+	const repoURL = "https://" + root
+	for _, tt := range []struct {
+		name       string
+		rootModule string // module path declared by the repository root go.mod
+	}{
+		{"root-module-is-parent", root},
+		// A fork keeps the original module path, unrelated to the requested one.
+		{"fork-declares-original-module", "github.com/go2spec-fixtures/original"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo, _ := createTestGitRepo(t, map[string]string{
+				"go.mod":     "module " + tt.rootModule + "\n\ngo 1.18\n",
+				"mono.go":    "package mono\n",
+				"sub/go.mod": "module " + tt.rootModule + "/sub\n\ngo 1.18\n",
+				"sub/sub.go": "package sub\n",
+			}, "v1.0.0")
+			installGitInsteadOfWrapper(t, repoURL, repo)
+
+			_, err := makeUpstreamSourceTarball(root+"/sub", "v1.0.0", false, nil, repoURL)
+			if err == nil || !strings.Contains(err.Error(), "only supports repository-root modules") {
+				t.Fatalf("makeUpstreamSourceTarball() error = %v, want nested module rejection", err)
+			}
+		})
+	}
+}
+
 func TestPackExplicitRepoURLBypassesPkgsite(t *testing.T) {
 	const original = "github.com/go2spec-fixtures/sdk"
 	const customRepo = "https://github.com/go2spec-fixtures/custom-fork"

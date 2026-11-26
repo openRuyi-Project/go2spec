@@ -752,6 +752,27 @@ func (u *upstream) findDependencies(gopath, repo string) error {
 	return nil
 }
 
+// gitFallbackRepoPath derives the repository path to clone for requestedPath
+// when pkg.go.dev does not know it and no -repo_url is given.
+func gitFallbackRepoPath(requestedPath string) (string, error) {
+	repoPath, _, _ := module.SplitPathVersion(requestedPath)
+	if root := fixedLayoutRepoRoot("https://" + repoPath); root != "" && root != repoPath {
+		return "", fmt.Errorf("%q is below repository root %q; Git source fallback only supports repository-root modules", requestedPath, root)
+	}
+	return repoPath, nil
+}
+
+// fixedLayoutRepoRoot returns the owner/repo import path of repoURL on
+// github.com and codeberg.org, or "" on other hosts.
+func fixedLayoutRepoRoot(repoURL string) string {
+	root := repoRootImportPath(repoURL)
+	host, _, _ := strings.Cut(root, "/")
+	if host != "github.com" && host != "codeberg.org" {
+		return ""
+	}
+	return root
+}
+
 // makeUpstreamSourceTarball downloads the source module from the Internet,
 // checks out the specified revision, determines the version number, removes
 // vendored dependencies, and creates a tarball of the upstream source code.
@@ -766,9 +787,18 @@ func makeUpstreamSourceTarball(requestedPath, revision string, forcePrerelease b
 			return nil, err
 		}
 		if explicitRepoURL != "" {
+			// A fork may declare an unrelated module path in go.mod, so also
+			// compare the requested path with the repository -repo_url names.
+			repoPath, _, _ := module.SplitPathVersion(requestedPath)
+			if root := fixedLayoutRepoRoot(explicitRepoURL); root != "" && strings.HasPrefix(repoPath, root+"/") {
+				return nil, fmt.Errorf("%q is below repository root %q given by -repo_url; Git source fallback only supports repository-root modules", requestedPath, root)
+			}
 			u.repoURL = gitCloneURLFromRepoURL(explicitRepoURL)
 		} else {
-			repoPath, _, _ := module.SplitPathVersion(requestedPath)
+			repoPath, err := gitFallbackRepoPath(requestedPath)
+			if err != nil {
+				return nil, err
+			}
 			u.repoURL = gitCloneURLFromRepoURL("https://" + repoPath)
 		}
 	} else {
@@ -846,6 +876,9 @@ func makeUpstreamSourceTarball(requestedPath, revision string, forcePrerelease b
 		u.importPath = modfile.ModulePath(data)
 		if err := module.CheckPath(u.importPath); err != nil {
 			return nil, fmt.Errorf("source module path: %w", err)
+		}
+		if strings.HasPrefix(requestedPath, u.importPath+"/") {
+			return nil, fmt.Errorf("%q is below module %q at the repository root; Git source fallback only supports repository-root modules", requestedPath, u.importPath)
 		}
 	}
 
