@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"golang.org/x/mod/module"
 )
 
 type specAssetFiles struct {
@@ -71,7 +73,20 @@ func getSpecAssetFilesForGopkg(gopkg string) (specAssetFiles, error) {
 }
 
 func writeSpec(dir, gopkg, openRuyiSrc, openRuyiLib, openRuyiProgram, version string,
-	pkgType packageType, u *upstream) error {
+	pkgType packageType, u *upstream, providesPath string, conflicts []string) error {
+
+	importPath := gopkg
+	if u.importPath != "" {
+		importPath = u.importPath
+	}
+	var metadata specMetadata
+	if u.metadata != nil {
+		metadata = *u.metadata
+	} else {
+		metadata = readSpecMetadata(gopkg, "")
+	}
+	description, license := metadata.description, metadata.license
+	longdescription := convertLongDescriptionForRPM(metadata.longDescription)
 
 	f, err := os.Create(filepath.Join(dir, "", openRuyiSrc+".spec"))
 	if err != nil {
@@ -79,34 +94,17 @@ func writeSpec(dir, gopkg, openRuyiSrc, openRuyiLib, openRuyiProgram, version st
 	}
 	defer f.Close()
 
-	description, err := getDescriptionForGopkg(gopkg)
-	if err != nil {
-		log.Printf("Could not determine description for %q: %v\n", gopkg, err)
-		description = "TODO: short description"
-	}
-	longdescription, err := getLongDescriptionForGopkg(gopkg)
-	if err != nil {
-		log.Printf("Could not determine long description for %q: %v\n", gopkg, err)
-		longdescription = "TODO: long description"
-	}
-	longdescription = convertLongDescriptionForRPM(longdescription)
-	license, err := getLicenseForGopkg(gopkg)
-	if err != nil {
-		log.Printf("Could not determine license for %q: %v\n", gopkg, err)
-		license = "TODO"
-	}
-	assetFiles, err := getSpecAssetFilesForGopkg(gopkg)
-	if err != nil {
-		log.Printf("Could not determine license/doc file paths for %q: %v\n", gopkg, err)
-	}
 	upstreamName := filepath.Base(gopkg)
 	if regexp.MustCompile(`^v\d+$`).MatchString(upstreamName) {
 		upstreamName = filepath.Base(filepath.Dir(gopkg))
 	}
-	repoURL, err := getRepoURLForGopkg(gopkg)
-	if err != nil {
-		log.Printf("Could not determine repository URL for %q: %v\n", gopkg, err)
+	repoURL := u.repoURL
+	if repoURL == "" {
 		repoURL = "TODO"
+	}
+
+	if providesPath == "" {
+		providesPath = importPath
 	}
 
 	// Write the spec file content
@@ -120,7 +118,7 @@ func writeSpec(dir, gopkg, openRuyiSrc, openRuyiLib, openRuyiProgram, version st
 
 	// Macros
 	fmt.Fprintf(f, "%%define _name           %s\n", upstreamName)
-	fmt.Fprintf(f, "%%define go_import_path  %s\n", gopkg)
+	fmt.Fprintf(f, "%%define go_import_path  %s\n", importPath)
 
 	if u.commitID != "" {
 		fmt.Fprintf(f, "%%define commit_id %s\n", u.commitID)
@@ -151,6 +149,17 @@ func writeSpec(dir, gopkg, openRuyiSrc, openRuyiLib, openRuyiProgram, version st
 	if sourceModulePath == "" {
 		sourceModulePath = gopkg
 	}
+	if u.importPath != "" {
+		repoPath, _, _ := module.SplitPathVersion(sourceModulePath)
+		switch {
+		case u.importPath != sourceModulePath:
+			// The module proxy rejects forks whose go.mod declares another path.
+			sourceModulePath = ""
+		case u.repoURL != gitCloneURLFromRepoURL("https://"+repoPath):
+			// -repo_url points to another repository than the module path.
+			sourceModulePath = ""
+		}
+	}
 	sourceURL, err := u.sourceURLForSpec(sourceModulePath)
 	if err != nil {
 		log.Printf("Could not determine remote source URL for %q: %v\n", gopkg, err)
@@ -170,28 +179,32 @@ func writeSpec(dir, gopkg, openRuyiSrc, openRuyiLib, openRuyiProgram, version st
 	fmt.Fprintf(f, "BuildRequires:  go\n")
 	fmt.Fprintf(f, "BuildRequires:  go-rpm-macros\n")
 	// And other BuildRequires from dependencies
-	rpmBuildDeps := convertDependenciesToRPM(u.repoDeps)
+	rpmBuildDeps := convertDependenciesToRPM(u.repoDeps, u.exactModules)
 	sort.Strings(rpmBuildDeps)
 	for _, dep := range rpmBuildDeps {
 		fmt.Fprintf(f, "BuildRequires:  %s\n", dep)
 	}
-	rpmRuntimeDeps := convertDependenciesToRPM(u.repoRunDeps)
+	rpmRuntimeDeps := convertDependenciesToRPM(u.repoRunDeps, u.exactModules)
 	sort.Strings(rpmRuntimeDeps)
 
 	// For different package types, write different sections
 	switch pkgType {
 	case typeLibrary:
-		writeRPMLibraryPackage(f, gopkg, openRuyiLib, longdescription, rpmRuntimeDeps)
+		writeRPMLibraryPackage(f, providesPath, openRuyiLib, longdescription, rpmRuntimeDeps, conflicts)
 	case typeProgram:
 		log.Printf("Nothing to do for program package.\n")
+		if len(conflicts) > 0 {
+			fmt.Fprintf(f, "\n")
+			writeRPMConflicts(f, conflicts)
+		}
 	// TODO: what can this be used for? ExclusiveArch %%{go_arches}?
 	//	writeRPMProgramPackage(f, gopkg, openRuyiProgram, longdescription)
 	case typeLibraryProgram:
-		writeRPMLibraryPackage(f, gopkg, openRuyiLib, longdescription, rpmRuntimeDeps)
+		writeRPMLibraryPackage(f, providesPath, openRuyiLib, longdescription, rpmRuntimeDeps, conflicts)
 		writeRPMProgramSubpackage(f, gopkg, openRuyiProgram, openRuyiSrc, description)
 	case typeProgramLibrary:
 		//writeRPMProgramPackage(f, gopkg, openRuyiProgram, longdescription)
-		writeRPMLibrarySubpackage(f, gopkg, openRuyiLib, openRuyiSrc, longdescription, rpmRuntimeDeps)
+		writeRPMLibrarySubpackage(f, gopkg, providesPath, openRuyiLib, openRuyiSrc, longdescription, rpmRuntimeDeps, conflicts)
 	default:
 		log.Fatalf("Invalid pkgType %d in writeRPMSpec(), aborting", pkgType)
 	}
@@ -203,7 +216,7 @@ func writeSpec(dir, gopkg, openRuyiSrc, openRuyiLib, openRuyiProgram, version st
 	fmt.Fprintf(f, "%s\n\n", strings.TrimRight(longdescription, "\n"))
 
 	// %files
-	writeRPMFilesSection(f, openRuyiSrc, openRuyiLib, openRuyiProgram, pkgType, assetFiles)
+	writeRPMFilesSection(f, openRuyiSrc, openRuyiLib, openRuyiProgram, pkgType, metadata.assetFiles)
 
 	// %changelog
 	fmt.Fprintf(f, "%%changelog\n")
@@ -212,11 +225,23 @@ func writeSpec(dir, gopkg, openRuyiSrc, openRuyiLib, openRuyiProgram, version st
 	return nil
 }
 
+func writeRPMConflicts(f *os.File, conflicts []string) {
+	for _, pkg := range conflicts {
+		fmt.Fprintf(f, "# Conflicts with %s.\n", pkg)
+		fmt.Fprintf(f, "# TODO: Explain why these packages cannot coexist.\n")
+		fmt.Fprintf(f, "Conflicts:      %s\n", pkg)
+	}
+}
+
 // For library package
-func writeRPMLibraryPackage(f *os.File, gopkg, openRuyiLib, longdesc string, deps []string) {
+func writeRPMLibraryPackage(f *os.File, providesPath, openRuyiLib, longdesc string, deps, conflicts []string) {
 	fmt.Fprintf(f, "\n")
-	fmt.Fprintf(f, "Provides:       go(%s) = %%{version}\n", gopkg)
+	fmt.Fprintf(f, "Provides:       go(%s) = %%{version}\n", providesPath)
 	fmt.Fprintf(f, "\n")
+	if len(conflicts) > 0 {
+		writeRPMConflicts(f, conflicts)
+		fmt.Fprintf(f, "\n")
+	}
 	// 库包的运行时依赖
 	if len(deps) > 0 {
 		for _, dep := range deps {
@@ -227,17 +252,19 @@ func writeRPMLibraryPackage(f *os.File, gopkg, openRuyiLib, longdesc string, dep
 }
 
 // For library subpackage
-func writeRPMLibrarySubpackage(f *os.File, gopkg, openRuyiLib, openRuyiSrc, longdesc string, deps []string) {
+func writeRPMLibrarySubpackage(f *os.File, gopkg, providesPath, openRuyiLib, openRuyiSrc, longdesc string, deps, conflicts []string) {
 	fmt.Fprintf(f, "\n")
 	fmt.Fprintf(f, "%%package -n %s\n", openRuyiLib)
 	fmt.Fprintf(f, "Summary:        Development files of %s\n", filepath.Base(gopkg))
-	fmt.Fprintf(f, "Provides:       go(%s) = %%{version}\n", gopkg)
+	fmt.Fprintf(f, "Provides:       go(%s) = %%{version}\n", providesPath)
 	fmt.Fprintf(f, "BuildArch:      noarch\n")
-	if len(deps) > 0 {
-		for _, dep := range deps {
-			fmt.Fprintf(f, "Requires:       %s\n", dep)
-		}
-	} else {
+	if len(conflicts) > 0 {
+		writeRPMConflicts(f, conflicts)
+	}
+	for _, dep := range deps {
+		fmt.Fprintf(f, "Requires:       %s\n", dep)
+	}
+	if len(deps) == 0 {
 		fmt.Fprintf(f, "\n")
 	}
 	fmt.Fprintf(f, "%%description -n %s\n", openRuyiLib)
@@ -325,11 +352,15 @@ func convertLongDescriptionForRPM(openRuyiSrc string) string {
 	return strings.Join(result, "\n")
 }
 
-func convertDependenciesToRPM(goPkgs []string) []string {
+func convertDependenciesToRPM(goPkgs []string, exactModules map[string]bool) []string {
 	// 使用 map 来去重和提取顶级包路径
 	topLevelPkgs := make(map[string]bool)
 
 	for _, goPkg := range goPkgs {
+		if exactModules[goPkg] {
+			topLevelPkgs[goPkg] = true
+			continue
+		}
 		// 提取顶级包：github.com/user/repo/subpkg -> github.com/user/repo
 		parts := strings.Split(goPkg, "/")
 		var topLevel string

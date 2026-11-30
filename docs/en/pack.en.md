@@ -34,6 +34,15 @@ go2spec pack golang.org/x/net
 -program_package_name <name>
     Override the program package name, and the source package name where applicable
 
+-provides <import-path>
+    Override the library RPM go(import/path) Provides
+
+-repo_url <url>
+    Override the upstream Git repository URL for one package
+
+-conflicts <rpm-name>
+    Declare a conflicting RPM package name in the generated spec; may be repeated
+
 -allow_unknown_hoster
     Allow an unknown hoster for package-name generation; review the result manually
 ```
@@ -56,6 +65,68 @@ If the target package directory already exists and is not empty, go2spec stops t
 - `program+library`, for program-first projects that also need a library subpackage
 
 If `-type` is omitted, go2spec infers the type from pkg.go.dev package metadata and local `go list` output.
+
+## Custom RPM Provides
+
+`-provides` accepts a Go import path without `go(...)` or a version. It replaces the
+library's `Provides: go(...) = %{version}`. Source module declarations, Go imports,
+`go_import_path`, installation paths and RPM names keep their existing behavior.
+Without the flag, the original path is used.
+
+For example, assign a custom RPM capability to the public DiscordGo project:
+
+```bash
+go2spec pack -type library -provides example.org/rpm/discordgo github.com/bwmarrin/discordgo@v0.29.0
+```
+
+The generated spec uses the specified custom Provides:
+
+```spec
+%define go_import_path  github.com/bwmarrin/discordgo
+Provides:       go(example.org/rpm/discordgo) = %{version}
+```
+
+Sources are still installed under `%{go_sys_gopath}/github.com/bwmarrin/discordgo`.
+
+For a fork not listed on pkg.go.dev, pass its repository root path directly (or
+specify `-repo_url <https://...>`):
+
+```bash
+go2spec pack -type library -provides github.com/yeongaori/discordgo-fork github.com/yeongaori/discordgo-fork@v0.0.0-20260319072544-e8e546f5d532
+```
+
+`go_import_path` and the installation path still follow the fork's `go.mod`,
+while `-provides` sets a separate RPM capability. `License:` is left as `TODO`
+for manual review.
+
+## RPM Conflicts
+
+Use `-conflicts` to explicitly declare one or more conflicting RPM package names
+(repeat the flag for multiple packages). Each conflict emits a `Conflicts:`
+entry with a comment placeholder for the maintainer to explain why the packages
+cannot coexist.
+
+## Go Module Replacements
+
+When the upstream `go.mod` contains active remote `replace` directives, `pack`
+maps imports from the replaced module (including subpackages) to the
+replacement module's `go(...)` capability in `BuildRequires:` and, where
+applicable, `Requires:`.
+
+For example, the public project `github.com/sipeed/picoclaw` replaces
+`github.com/bwmarrin/discordgo` with `github.com/yeongaori/discordgo-fork`. The
+complete workflow is:
+
+```bash
+# 1. Package the fork: declare its own Provides and a Conflict with the original
+go2spec pack -type library \
+  -provides github.com/yeongaori/discordgo-fork \
+  -conflicts go-github-bwmarrin-discordgo \
+  github.com/yeongaori/discordgo-fork@v0.0.0-20260319072544-e8e546f5d532
+
+# 2. Package picoclaw: replace generates BuildRequires: go(github.com/yeongaori/discordgo-fork)
+go2spec pack github.com/sipeed/picoclaw
+```
 
 ## Select separate releases for multiple Modules and combine them into one RPM
 

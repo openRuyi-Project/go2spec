@@ -34,6 +34,15 @@ go2spec pack golang.org/x/net
 -program_package_name <name>
     覆盖程序包名，适用时也覆盖源包名
 
+-provides <import-path>
+    覆盖库包的 RPM go(import/path) Provides
+
+-repo_url <url>
+    覆盖单个包的 Git 源码仓库地址
+
+-conflicts <rpm-name>
+    在生成的 spec 中声明冲突的 RPM 包名（可重复指定）
+
 -allow_unknown_hoster
     允许未知 hoster 参与包名生成，生成结果必须人工检查
 ```
@@ -56,6 +65,56 @@ go2spec pack golang.org/x/net
 - `program+library`，适合以程序为主，同时需要库子包的项目
 
 不传 `-type` 时，go2spec 会根据 pkg.go.dev package 元数据和本地 `go list` 输出推断类型。
+
+## 自定义 RPM Provides
+
+`-provides` 接受一个 Go import path，不包含 `go(...)` 或版本。它替换库包对外声明的
+`Provides: go(...) = %{version}`；源码中的 module 声明、Go imports、`go_import_path`、
+实际安装路径和 RPM 包名保持原有行为。未指定时仍使用原路径。
+
+例如，为公开项目 DiscordGo 声明一个自定义 RPM capability：
+
+```bash
+go2spec pack -type library -provides example.org/rpm/discordgo github.com/bwmarrin/discordgo@v0.29.0
+```
+
+生成出的 spec 将使用提供的自定义 Provides：
+
+```spec
+%define go_import_path  github.com/bwmarrin/discordgo
+Provides:       go(example.org/rpm/discordgo) = %{version}
+```
+
+源码仍安装到 `%{go_sys_gopath}/github.com/bwmarrin/discordgo`。
+
+对于未被 pkg.go.dev 收录的 Fork，可直接传入仓库根路径（或用 `-repo_url <https://...>` 指定仓库地址）：
+
+```bash
+go2spec pack -type library -provides github.com/yeongaori/discordgo-fork github.com/yeongaori/discordgo-fork@v0.0.0-20260319072544-e8e546f5d532
+```
+
+`go_import_path` 与安装路径仍按 Fork 的 `go.mod` 生成，`-provides` 用于声明独立的 RPM capability，`License:` 保留为 `TODO` 由维护者补充。
+
+## 指定 RPM Conflicts
+
+通过 `-conflicts` 显式指定一个或多个存在冲突的 RPM 包名（多个包可重复传参），会在生成的 spec 中写出对应的 `Conflicts:` 及注释模板，由维护者补充具体冲突原因。
+
+## Go Module `replace` 解析
+
+当上游项目的 `go.mod` 含有实际生效的远程 `replace` 指令时，`pack` 会将被替换模块及其子包的依赖映射为替换目标对应的 `go(...)` capability，写入 `BuildRequires:` 和适用的 `Requires:`。
+
+以公开项目 `github.com/sipeed/picoclaw`（将 `github.com/bwmarrin/discordgo` 替换为 `github.com/yeongaori/discordgo-fork`）为例，完整工作流程如下：
+
+```bash
+# 1. 打包 Fork：声明独立 Provides 及与原包的冲突
+go2spec pack -type library \
+  -provides github.com/yeongaori/discordgo-fork \
+  -conflicts go-github-bwmarrin-discordgo \
+  github.com/yeongaori/discordgo-fork@v0.0.0-20260319072544-e8e546f5d532
+
+# 2. 打包 picoclaw：自动按 replace 生成 BuildRequires: go(github.com/yeongaori/discordgo-fork)
+go2spec pack github.com/sipeed/picoclaw
+```
 
 ## 多个 module 分别选版本，合成一个 RPM
 
