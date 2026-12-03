@@ -1650,7 +1650,7 @@ func packPackage(gopkg, gitRevision string, opts packOptions, prepared *upstream
 	}
 
 	if err := writeSpec(dir, gopkg, openRuyiSrc, openRuyiLib, openRuyiProgram, u.version,
-		pkgType, u, opts.providesPath, opts.conflicts); err != nil {
+		pkgType, u, opts.providesPath, opts.conflicts, opts.repoURL != ""); err != nil {
 		_ = os.Remove(orig)
 		return fmt.Errorf("create spec file: %w", err)
 	}

@@ -82,47 +82,61 @@ func TestReadSpecMetadataLocal(t *testing.T) {
 }
 
 func TestPackExplicitRepoURLOnUnsupportedHosterSkipsModuleProxy(t *testing.T) {
-	const original = "github.com/go2spec-fixtures/sdk"
-	const customRepo = "https://git.example.org/me/sdk"
-	// The fork keeps the requested module path, so the module proxy would serve
-	// the original module instead of the repository selected by -repo_url.
-	repo, _ := createTestGitRepo(t, map[string]string{
-		"go.mod":    "module " + original + "\n\ngo 1.18\n",
-		"sdk.go":    "package sdk\n",
-		"LICENSE":   "MIT\n",
-		"README.md": "Fork on a self-hosted Git server.\n",
-	}, "v1.0.0")
-	installGitInsteadOfWrapper(t, customRepo, repo)
+	for _, tt := range []struct {
+		name       string
+		modulePath string
+		repoURL    string
+	}{
+		// The fork keeps the requested module path, so the module proxy would
+		// serve the original module instead of the repository selected by -repo_url.
+		{"fork-keeps-module-path", "github.com/go2spec-fixtures/sdk", "https://git.example.org/me/sdk"},
+		// A vanity path's go-import metadata may point to another repository
+		// even when -repo_url matches the module path.
+		{"vanity-module-path", "go.example.org/sdk", "https://go.example.org/sdk"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo, _ := createTestGitRepo(t, map[string]string{
+				"go.mod":    "module " + tt.modulePath + "\n\ngo 1.18\n",
+				"sdk.go":    "package sdk\n",
+				"LICENSE":   "MIT\n",
+				"README.md": "Fork on a self-hosted Git server.\n",
+			}, "v1.0.0")
+			installGitInsteadOfWrapper(t, tt.repoURL, repo)
 
-	oldHTTPClient := http.DefaultClient
-	http.DefaultClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
-	})}
-	t.Cleanup(func() { http.DefaultClient = oldHTTPClient })
+			oldHTTPClient := http.DefaultClient
+			http.DefaultClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+			})}
+			t.Cleanup(func() { http.DefaultClient = oldHTTPClient })
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("unexpected pkgsite request when -repo_url is set: %s", r.URL)
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	t.Cleanup(srv.Close)
-	oldBase, oldClient, oldCache := pkgsiteAPIBase, pkgsiteHTTPClient, pkgsiteInfoCache
-	pkgsiteAPIBase, pkgsiteHTTPClient, pkgsiteInfoCache = srv.URL, srv.Client(), make(map[string]*pkgsiteInfo)
-	t.Cleanup(func() {
-		pkgsiteAPIBase, pkgsiteHTTPClient, pkgsiteInfoCache = oldBase, oldClient, oldCache
-	})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("unexpected pkgsite request when -repo_url is set: %s", r.URL)
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			t.Cleanup(srv.Close)
+			oldBase, oldClient, oldCache := pkgsiteAPIBase, pkgsiteHTTPClient, pkgsiteInfoCache
+			pkgsiteAPIBase, pkgsiteHTTPClient, pkgsiteInfoCache = srv.URL, srv.Client(), make(map[string]*pkgsiteInfo)
+			t.Cleanup(func() {
+				pkgsiteAPIBase, pkgsiteHTTPClient, pkgsiteInfoCache = oldBase, oldClient, oldCache
+			})
 
-	t.Chdir(t.TempDir())
-	if code := mainPack([]string{"-type", "library", "-repo_url", customRepo, original + "@v1.0.0"}, nil); code != 0 {
-		t.Fatalf("mainPack() = %d, want 0", code)
-	}
-	const rpmName = "go-github-go2spec-fixtures-sdk"
-	data, err := os.ReadFile(filepath.Join(rpmName, rpmName+".spec"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	spec := string(data)
-	if strings.Contains(spec, "proxy.golang.org") || !strings.Contains(spec, "Source0:        TODO\n") {
-		t.Fatalf("Source0 must not fall back to the module proxy for -repo_url:\n%s", spec)
+			t.Chdir(t.TempDir())
+			if code := mainPack([]string{"-type", "library", "-allow_unknown_hoster", "-repo_url", tt.repoURL, tt.modulePath + "@v1.0.0"}, nil); code != 0 {
+				t.Fatalf("mainPack() = %d, want 0", code)
+			}
+			specs, err := filepath.Glob(filepath.Join("*", "*.spec"))
+			if err != nil || len(specs) != 1 {
+				t.Fatalf("spec files = %v, %v; want exactly one", specs, err)
+			}
+			data, err := os.ReadFile(specs[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := string(data)
+			if strings.Contains(spec, "proxy.golang.org") || !strings.Contains(spec, "Source0:        TODO\n") {
+				t.Fatalf("Source0 must not fall back to the module proxy for -repo_url:\n%s", spec)
+			}
+		})
 	}
 }
 
