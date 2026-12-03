@@ -921,6 +921,12 @@ func makeUpstreamSourceTarball(requestedPath, revision string, forcePrerelease b
 		if strings.HasPrefix(requestedPath, u.importPath+"/") {
 			return nil, fmt.Errorf("%q is below module %q at the repository root; Git source fallback only supports repository-root modules", requestedPath, u.importPath)
 		}
+		// Only GitHub and Codeberg URLs prove that requestedPath is the
+		// repository root; elsewhere it may belong to a nested module.
+		repoPath, _, _ := module.SplitPathVersion(requestedPath)
+		if requestedPath != u.importPath && fixedLayoutRepoRoot(u.repoURL) != repoPath {
+			return nil, fmt.Errorf("%q differs from module %q at the repository root; Git source fallback only supports repository-root modules", requestedPath, u.importPath)
+		}
 	}
 
 	if err := u.findMains(gopath, sourceRepo); err != nil {

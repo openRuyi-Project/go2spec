@@ -97,7 +97,9 @@ go2spec pack -type library -provides github.com/yeongaori/discordgo-fork github.
 
 `go_import_path` and the installation path still follow the fork's `go.mod`,
 while `-provides` sets a separate RPM capability. `License:` is left as `TODO`
-for manual review.
+for manual review. A fork whose `go.mod` declares another module path is only
+supported on GitHub and Codeberg; on other hosts the requested path must match
+the module path in the repository-root `go.mod`.
 
 ## RPM Conflicts
 

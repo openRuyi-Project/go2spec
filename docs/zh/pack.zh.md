@@ -93,7 +93,7 @@ Provides:       go(example.org/rpm/discordgo) = %{version}
 go2spec pack -type library -provides github.com/yeongaori/discordgo-fork github.com/yeongaori/discordgo-fork@v0.0.0-20260319072544-e8e546f5d532
 ```
 
-`go_import_path` 与安装路径仍按 Fork 的 `go.mod` 生成，`-provides` 用于声明独立的 RPM capability，`License:` 保留为 `TODO` 由维护者补充。
+`go_import_path` 与安装路径仍按 Fork 的 `go.mod` 生成，`-provides` 用于声明独立的 RPM capability，`License:` 保留为 `TODO` 由维护者补充。`go.mod` 声明了其他模块路径的 Fork 仅支持 GitHub 和 Codeberg；其他托管平台上，请求路径必须与仓库根目录 `go.mod` 中的模块路径一致。
 
 ## 指定 RPM Conflicts
 

@@ -262,21 +262,27 @@ func TestGitFallbackRejectsNestedModuleBelowRepositoryRoot(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
 		rootModule string // module path declared by the repository root go.mod
+		subModule  string // module path declared by sub/go.mod
+		repoURL    string
+		requested  string
 	}{
-		{"root-module-is-parent", root},
+		{"root-module-is-parent", root, root + "/sub", repoURL, root + "/sub"},
 		// A fork keeps the original module path, unrelated to the requested one.
-		{"fork-declares-original-module", "github.com/go2spec-fixtures/original"},
+		{"fork-declares-original-module", "github.com/go2spec-fixtures/original", "github.com/go2spec-fixtures/original/sub", repoURL, root + "/sub"},
+		// A custom-hosted monorepo whose root module path is unrelated to the
+		// independently released nested module.
+		{"custom-host-unrelated-root-module", "example.com/unrelated", "git.example.org/me/mono/sub", "https://git.example.org/me/mono", "git.example.org/me/mono/sub"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			repo, _ := createTestGitRepo(t, map[string]string{
 				"go.mod":     "module " + tt.rootModule + "\n\ngo 1.18\n",
 				"mono.go":    "package mono\n",
-				"sub/go.mod": "module " + tt.rootModule + "/sub\n\ngo 1.18\n",
+				"sub/go.mod": "module " + tt.subModule + "\n\ngo 1.18\n",
 				"sub/sub.go": "package sub\n",
 			}, "v1.0.0")
-			installGitInsteadOfWrapper(t, repoURL, repo)
+			installGitInsteadOfWrapper(t, tt.repoURL, repo)
 
-			_, err := makeUpstreamSourceTarball(root+"/sub", "v1.0.0", false, nil, repoURL)
+			_, err := makeUpstreamSourceTarball(tt.requested, "v1.0.0", false, nil, tt.repoURL)
 			if err == nil || !strings.Contains(err.Error(), "only supports repository-root modules") {
 				t.Fatalf("makeUpstreamSourceTarball() error = %v, want nested module rejection", err)
 			}
