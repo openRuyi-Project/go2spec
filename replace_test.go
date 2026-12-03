@@ -235,6 +235,37 @@ func TestFindDependenciesIgnoresGoWorkReplacements(t *testing.T) {
 	}
 }
 
+func TestFindDependenciesWithoutReplaceIgnoresGoWork(t *testing.T) {
+	home := t.TempDir()
+	aggregateWriteFile(t, filepath.Join(home, ".config", "go", "env"), []byte("GOPROXY=off\nGOSUMDB=off\n"))
+	t.Setenv("HOME", home)
+
+	gopath := t.TempDir()
+	const app = "github.com/example/app"
+	repoDir := filepath.Join(gopath, "src", app)
+	// go.mod has no replace directives; only go.work uses the nested module
+	// and replaces its dependency.
+	for name, content := range map[string]string{
+		"go.mod":               "module " + app + "\n\ngo 1.24\n",
+		"app.go":               "package app\n",
+		"go.work":              "go 1.24\n\nuse .\nuse ./tools\n\nreplace example.com/toolsdep => ./toolsdep\n",
+		"tools/go.mod":         "module " + app + "/tools\n\ngo 1.24\n\nrequire example.com/toolsdep v1.0.0\n",
+		"tools/tools.go":       "package tools\nimport _ \"example.com/toolsdep\"\n",
+		"toolsdep/go.mod":      "module example.com/toolsdep\n\ngo 1.24\n",
+		"toolsdep/toolsdep.go": "package toolsdep\n",
+	} {
+		aggregateWriteFile(t, filepath.Join(repoDir, name), []byte(content))
+	}
+
+	u := &upstream{modulePath: app}
+	if err := u.findDependencies(gopath, app); err != nil {
+		t.Fatalf("findDependencies() error = %v", err)
+	}
+	if len(u.repoDeps) != 0 {
+		t.Fatalf("repoDeps = %v, want none from go.work modules", u.repoDeps)
+	}
+}
+
 func TestFindDependenciesRejectsUnsupportedReplaces(t *testing.T) {
 	setOfflineGoHome(t)
 

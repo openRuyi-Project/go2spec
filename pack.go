@@ -582,7 +582,7 @@ func (u *upstream) findMains(gopath, repo string) error {
 	}
 	cmd := exec.Command("go", "list", "-e", "-f", "{{.ImportPath}} {{.Name}}", pattern+"/...")
 	cmd.Dir = filepath.Join(gopath, "src", repo)
-	cmd.Env = passthroughEnv()
+	cmd.Env = moduleGraphEnv()
 	cmd.Stderr = os.Stderr
 	log.Println("findMains: Running", cmd, "in", cmd.Dir)
 	out, err := cmd.Output()
@@ -591,7 +591,7 @@ func (u *upstream) findMains(gopath, repo string) error {
 		log.Printf("Retrying without appending \"/...\" to repo")
 		cmd = exec.Command("go", "list", "-e", "-f", "{{.ImportPath}} {{.Name}}", pattern)
 		cmd.Dir = filepath.Join(gopath, "src", repo)
-		cmd.Env = passthroughEnv()
+		cmd.Env = moduleGraphEnv()
 		cmd.Stderr = os.Stderr
 		log.Println("findMains: Running", cmd, "in", cmd.Dir)
 		out, err = cmd.Output()
@@ -697,13 +697,10 @@ func (u *upstream) findDependencies(gopath, repo string) error {
 	}
 
 	args := []string{"list", "-e", "-json"}
-	env := passthroughEnv()
+	env := moduleGraphEnv()
 	dependencyRoot := importPath
 	if replaces != nil {
 		args = []string{"list", "-e", "-deps", "-test", "-json"}
-		// Use the same workspace settings as loadModuleReplacements, so that a
-		// go.work cannot select other replacements for package discovery.
-		env = moduleGraphEnv()
 		// With ownership information, a nested module can be distinguished from
 		// a package in the root module even if both share its import path prefix.
 		dependencyRoot = ""
