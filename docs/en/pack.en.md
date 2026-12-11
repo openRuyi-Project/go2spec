@@ -47,6 +47,13 @@ go2spec pack golang.org/x/net
     Allow an unknown hoster for package-name generation; review the result manually
 ```
 
+### Flag restrictions
+
+- `-combine` cannot be combined with `-git_revision`, `-force_prerelease`, `-list`, `-program_package_name`, `-allow_unknown_hoster`, `-provides`, `-repo_url` or `-conflicts`.
+- `-combine` supports only the library package type: omit `-type` or use `-type library`.
+- `-package_name`, `-package_version`, `-license` and `-url` are `-combine` options and are rejected without it.
+- `-provides`, `-repo_url` and `-conflicts` each require exactly one package argument and cannot be combined with `-list`.
+
 ## Output
 
 After a successful run, the current directory contains:
@@ -65,6 +72,19 @@ If the target package directory already exists and is not empty, go2spec stops t
 - `program+library`, for program-first projects that also need a library subpackage
 
 If `-type` is omitted, go2spec infers the type from pkg.go.dev package metadata and local `go list` output.
+
+## Revision and version selection
+
+The RPM `Version:` is derived from the Git revision being packaged:
+
+| Input | Resulting `Version:` |
+|---|---|
+| SemVer tag, such as `v1.2.3` | `1.2.3`; a pre-release such as `v1.2.3-rc1` becomes `1.2.3~rc1` |
+| Pseudo-version | Kept as given, without the leading `v`, and packaged at its commit |
+| Branch, commit, or `-force_prerelease` | Commit snapshot `0+git<packaging-date>.<short-hash>` (a branch or commit that a version tag points at exactly uses that tag) |
+| No revision | Latest tag that contains a digit, otherwise a commit snapshot |
+
+A tag that you request explicitly is never replaced by another version. If it cannot be converted into a valid RPM Version, for example `nightly` or `v1.2.3-foo`, `pack` stops with an error that names the tag; request a release tag, a commit or a pseudo-version instead. A tag that was only picked automatically as the latest tag and cannot be converted is skipped with a warning, and a commit snapshot of the checked-out revision is packaged instead. Before a spec is written, the final `Version:` must be non-empty and start with a digit, and may only contain letters, digits and `. _ + ~ ^`; pseudo-versions keep their existing form and are exempt from this character check.
 
 ## Custom RPM Provides
 
@@ -114,6 +134,19 @@ When the upstream `go.mod` contains active remote `replace` directives, `pack`
 maps imports from the replaced module (including subpackages) to the
 replacement module's `go(...)` capability in `BuildRequires:` and, where
 applicable, `Requires:`.
+
+Supported scope:
+
+- Only `replace` directives in the `go.mod` at the root of the packaged Module are read. They are resolved through the Go module graph with `GOWORK=off`, so only directives that are actually in effect count; `replace` directives inside dependencies, and `go.work` files, are ignored.
+- A remote replacement must point to a valid module path with a canonical fixed version, such as `v1.2.3` or a pseudo-version. Otherwise (for example `v1.2`) the replacement is rejected when a package of the replaced module is imported.
+- A local path replacement (`=> ./dir`) is not supported. It is rejected with an explicit error when a package of the replaced module is imported; replacements the project does not import are ignored.
+- A `replace` that changes only the version, not the Module path (`X v1.0.0 => X v1.1.0`), keeps the original Module path as its capability; no replacement path is introduced. The version is not written to the RPM dependency.
+- If the owning Module of an imported package cannot be determined while a `replace` could apply, `pack` fails instead of dropping the dependency.
+- `-list` go.mod files and `-combine` still reject `replace`, `exclude` and `retract`.
+
+### Nested Modules
+
+A Go repository may contain several independently released Modules whose import paths share a prefix, for example `example.org/mono` and `example.org/mono/sdk`. `pack` does not treat an import as internal just because its path starts with the root Module path. It asks the Go command which Module provides the package: packages of the root Module are not dependencies, while packages of a separate nested Module are kept as external dependencies and use that Module's own path (or its `replace` target) in `go(...)`. If the owner of such an import cannot be determined, `pack` fails with an explicit error; for example, the nested Module is imported but missing from `go.mod`.
 
 For example, the public project `github.com/sipeed/picoclaw` replaces
 `github.com/bwmarrin/discordgo` with `github.com/yeongaori/discordgo-fork`. The

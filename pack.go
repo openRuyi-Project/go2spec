@@ -698,13 +698,12 @@ func (u *upstream) findDependencies(gopath, repo string) error {
 
 	args := []string{"list", "-e", "-json"}
 	env := moduleGraphEnv()
-	dependencyRoot := importPath
 	if replaces != nil {
 		args = []string{"list", "-e", "-deps", "-test", "-json"}
-		// With ownership information, a nested module can be distinguished from
-		// a package in the root module even if both share its import path prefix.
-		dependencyRoot = ""
 	}
+	// Imports are never filtered by the root import path prefix here: a nested
+	// module released on its own shares that prefix. Ownership decides below.
+	const dependencyRoot = ""
 	cmd := exec.Command("go", append(args, pattern+"/...")...)
 	cmd.Dir = repoDir
 	cmd.Env = env
@@ -778,14 +777,25 @@ func (u *upstream) findDependencies(gopath, repo string) error {
 		delete(testDeps, line)
 	}
 
-	if replaces != nil {
-		u.exactModules = make(map[string]bool)
-		if err := replaces.applyToDependencies(runtimeDeps, packageOwners, importPath, u.exactModules); err != nil {
+	if replaces == nil {
+		// No -deps listing is available; look up the owners of imports that
+		// share the root module's path prefix.
+		owners, err := resolveRootPrefixOwners(repoDir, importPath, runtimeDeps, testDeps)
+		if err != nil {
 			return err
 		}
-		if err := replaces.applyToDependencies(testDeps, packageOwners, importPath, u.exactModules); err != nil {
-			return err
-		}
+		packageOwners = owners
+	}
+	exactModules := make(map[string]bool)
+	if err := replaces.applyToDependencies(runtimeDeps, packageOwners, importPath, exactModules); err != nil {
+		return err
+	}
+	if err := replaces.applyToDependencies(testDeps, packageOwners, importPath, exactModules); err != nil {
+		return err
+	}
+	// Plain projects without replace or nested modules keep exactModules unset.
+	if replaces != nil || len(exactModules) > 0 {
+		u.exactModules = exactModules
 	}
 
 	u.setRepoDependencies(runtimeDeps, testDeps)
@@ -892,6 +902,15 @@ func makeUpstreamSourceTarball(requestedPath, revision string, forcePrerelease b
 	u.version, err = pkgVersionFromGit(repoDir, u, preferredRevision, forcePrerelease)
 	if err != nil {
 		return nil, fmt.Errorf("get package version from Git: %w", err)
+	}
+
+	// Pseudo-versions keep their Go form here and are validated by
+	// pkgVersionFromGit; every other version must be a valid RPM Version so
+	// that no spec is generated with an empty or malformed Version field.
+	if !module.IsPseudoVersion("v" + u.version) {
+		if err := validateRPMVersion(u.version); err != nil {
+			return nil, fmt.Errorf("get package version from Git: %w", err)
+		}
 	}
 
 	log.Printf("Package version is %q\n", u.version)

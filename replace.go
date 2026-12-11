@@ -128,12 +128,20 @@ func (g *moduleReplacements) hasReplacedAncestor(modPath string) bool {
 	return false
 }
 
-// applyToDependencies maps imported packages owned by replaced modules to the
-// replacement module paths and records them in exactModules. It fails when a
-// package may be replaced but cannot be mapped.
+// applyToDependencies maps imported packages to the module that really
+// provides them. Imports of packages owned by replaced modules are mapped to
+// the replacement module paths; imports of independently released nested
+// modules (same import path prefix as root, different module) are kept as
+// external dependencies. Both are recorded in exactModules, because their
+// capability path is not the first three path elements. It fails when the
+// owner of a package that may be internal or replaced cannot be determined.
+// g may be nil when go.mod has no replace directives.
 func (g *moduleReplacements) applyToDependencies(deps map[string]bool, packageOwners map[string]string, root string, exactModules map[string]bool) error {
 	if len(deps) == 0 {
 		return nil
+	}
+	if g == nil {
+		g = &moduleReplacements{}
 	}
 	mapped := make(map[string]bool, len(deps))
 	for dep := range deps {
@@ -156,14 +164,25 @@ func (g *moduleReplacements) applyToDependencies(deps map[string]bool, packageOw
 				exactModules[owner] = true
 				continue
 			}
+			if importWithin(dep, root) {
+				// A nested module released on its own: the import path prefix
+				// matches the root module, but the package is not part of it.
+				mapped[owner] = true
+				exactModules[owner] = true
+				continue
+			}
 		} else {
 			for _, rPath := range g.replacementPaths {
 				if importWithin(dep, rPath) {
 					return fmt.Errorf("cannot determine module ownership of imported package %q to apply replace for %q", dep, rPath)
 				}
 			}
+			// Never drop a dependency just because of its import path prefix.
+			if importWithin(dep, root) {
+				return fmt.Errorf("cannot determine whether imported package %q belongs to module %q or to a separately released nested module", dep, root)
+			}
 		}
-		if !shouldIgnoreGoDependency(dep, root) {
+		if !shouldIgnoreGoDependency(dep, "") {
 			mapped[dep] = true
 		}
 	}
@@ -172,4 +191,53 @@ func (g *moduleReplacements) applyToDependencies(deps map[string]bool, packageOw
 		deps[dep] = true
 	}
 	return nil
+}
+
+// resolveRootPrefixOwners asks the Go command which module provides each
+// import whose path starts with the root module path. It is only needed when
+// go.mod has no replace directives (otherwise the -deps listing already holds
+// the owners), and it keeps ordinary projects, with no such imports, from
+// running any extra command.
+func resolveRootPrefixOwners(repoDir, root string, deps ...map[string]bool) (map[string]string, error) {
+	seen := make(map[string]bool)
+	var candidates []string
+	for _, set := range deps {
+		for dep := range set {
+			dep = moduleSelectionCanonicalImportPath(dep)
+			if importWithin(dep, root) && !seen[dep] {
+				seen[dep] = true
+				candidates = append(candidates, dep)
+			}
+		}
+	}
+	owners := make(map[string]string)
+	if len(candidates) == 0 {
+		return owners, nil
+	}
+	slices.Sort(candidates)
+	cmd := exec.Command("go", append([]string{"list", "-e", "-json", "--"}, candidates...)...)
+	cmd.Dir = repoDir
+	cmd.Env = moduleGraphEnv()
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("resolve module ownership of imports below %q: %w", root, err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(out))
+	for {
+		var pkg goListPackage
+		err := dec.Decode(&pkg)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode go list ownership output: %w", err)
+		}
+		// Packages that failed to load keep an empty owner, so that
+		// applyToDependencies reports them instead of dropping them.
+		if pkg.Module != nil && pkg.Error == nil {
+			owners[pkg.ImportPath] = pkg.Module.Path
+		}
+	}
+	return owners, nil
 }
