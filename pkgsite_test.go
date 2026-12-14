@@ -825,14 +825,17 @@ func TestPkgVersionFromGitAcceptsPseudoVersion(t *testing.T) {
 	}, "commit", "-m", "initial")
 	fullHash := strings.TrimSpace(runGit(t, dir, nil, "rev-parse", "HEAD"))
 	pseudoVersion := "v0.0.0-20260722051018-" + fullHash[:12]
+	oldNow := packagingDateNow
+	packagingDateNow = func() time.Time { return time.Date(2026, 10, 19, 0, 0, 0, 0, time.UTC) }
+	t.Cleanup(func() { packagingDateNow = oldNow })
 
 	u := upstream{}
 	got, err := pkgVersionFromGit(dir, &u, pseudoVersion, false)
 	if err != nil {
 		t.Fatalf("pkgVersionFromGit() returned error: %v", err)
 	}
-	if got != strings.TrimPrefix(pseudoVersion, "v") {
-		t.Fatalf("pkgVersionFromGit() = %q, want %q", got, strings.TrimPrefix(pseudoVersion, "v"))
+	if want := "0+git20261019." + fullHash[:7]; got != want || u.version != want {
+		t.Fatalf("pkgVersionFromGit() = %q, u.version = %q, want %q", got, u.version, want)
 	}
 	if u.commitIsh != fullHash[:12] || u.isRelease {
 		t.Fatalf("commitIsh = %q, isRelease = %v, want %q and false", u.commitIsh, u.isRelease, fullHash[:12])

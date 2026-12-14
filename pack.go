@@ -48,6 +48,7 @@ type upstream struct {
 	commitID     string          // full commit hash for commit-pinned snapshot builds
 	tag          string          // Latest upstream tag, if any
 	commitIsh    string          // commit-ish corresponding to upstream version to be packaged
+	pseudo       string          // requested Go pseudo-version, if any; version holds its RPM form
 	remote       string          // git remote, set to short hostname if upstream git history is included
 	firstMain    string          // import path of the first main package within repo, if any
 	packageName  string          // package name from pkgsite or the downloaded source
@@ -369,18 +370,23 @@ func (u *upstream) sourceRefForSpec() (string, error) {
 // hoster tarballs for repo-root modules, and uses proxy.golang.org zips for
 // repo subdirectories or unsupported hosters. It returns an error for
 // commit-pinned subdirectory modules because the proxy requires a canonical
-// pseudo-version.
+// pseudo-version. A requested pseudo-version is written out in full for the
+// proxy, which does not serve zips for the bare commit that hosters accept.
 func (u *upstream) sourceURLForSpec(modulePath string) (string, error) {
 	ref, err := u.sourceRefForSpec()
 	if err != nil {
 		return "", err
+	}
+	proxyRef := ref
+	if u.pseudo != "" {
+		proxyRef = u.pseudo
 	}
 	if moduleUsesRepoSubdir(modulePath, u.repoURL) {
 		if strings.Contains(ref, "commit_id") {
 			return "", fmt.Errorf("module proxy Source0 for commit-pinned subdirectory module %q requires a canonical pseudo-version", modulePath)
 		}
 		return fmt.Sprintf("https://proxy.golang.org/%s/@v/%s.zip#/%%{_name}-%%{version}.zip",
-			moduleProxyEscapedPath(modulePath), moduleProxyVersionForSpec(ref)), nil
+			moduleProxyEscapedPath(modulePath), moduleProxyVersionForSpec(proxyRef)), nil
 	}
 	tarURL, err := u.tarballURLForRef(ref, "gz")
 	if err == nil {
@@ -390,7 +396,7 @@ func (u *upstream) sourceURLForSpec(modulePath string) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("https://proxy.golang.org/%s/@v/%s.zip#/%%{_name}-%%{version}.zip",
-		moduleProxyEscapedPath(modulePath), moduleProxyVersionForSpec(ref)), nil
+		moduleProxyEscapedPath(modulePath), moduleProxyVersionForSpec(proxyRef)), nil
 }
 
 func (u *upstream) tarballFromHoster() error {
@@ -698,13 +704,12 @@ func (u *upstream) findDependencies(gopath, repo string) error {
 
 	args := []string{"list", "-e", "-json"}
 	env := moduleGraphEnv()
-	dependencyRoot := importPath
 	if replaces != nil {
 		args = []string{"list", "-e", "-deps", "-test", "-json"}
-		// With ownership information, a nested module can be distinguished from
-		// a package in the root module even if both share its import path prefix.
-		dependencyRoot = ""
 	}
+	// Imports are never filtered by the root import path prefix here: a nested
+	// module released on its own shares that prefix. Ownership decides below.
+	const dependencyRoot = ""
 	cmd := exec.Command("go", append(args, pattern+"/...")...)
 	cmd.Dir = repoDir
 	cmd.Env = env
@@ -778,14 +783,25 @@ func (u *upstream) findDependencies(gopath, repo string) error {
 		delete(testDeps, line)
 	}
 
-	if replaces != nil {
-		u.exactModules = make(map[string]bool)
-		if err := replaces.applyToDependencies(runtimeDeps, packageOwners, importPath, u.exactModules); err != nil {
+	if replaces == nil {
+		// No -deps listing is available; look up the owners of imports that
+		// share the root module's path prefix.
+		owners, err := resolveRootPrefixOwners(repoDir, importPath, runtimeDeps, testDeps)
+		if err != nil {
 			return err
 		}
-		if err := replaces.applyToDependencies(testDeps, packageOwners, importPath, u.exactModules); err != nil {
-			return err
-		}
+		packageOwners = owners
+	}
+	exactModules := make(map[string]bool)
+	if err := replaces.applyToDependencies(runtimeDeps, packageOwners, importPath, exactModules); err != nil {
+		return err
+	}
+	if err := replaces.applyToDependencies(testDeps, packageOwners, importPath, exactModules); err != nil {
+		return err
+	}
+	// Plain projects without replace or nested modules keep exactModules unset.
+	if replaces != nil || len(exactModules) > 0 {
+		u.exactModules = exactModules
 	}
 
 	u.setRepoDependencies(runtimeDeps, testDeps)
@@ -864,6 +880,50 @@ func makeUpstreamSourceTarball(requestedPath, revision string, forcePrerelease b
 		return nil, fmt.Errorf("not a git repository; This program currently only supports git")
 	}
 
+	log.Printf("Determining upstream version number\n")
+
+	preferredRevision := revision
+	if preferredRevision == "" && info != nil && !(forcePrerelease && module.IsPseudoVersion(info.Package.Version)) {
+		// -force_prerelease asks for the tip of the default branch, not for the
+		// commit of the latest pseudo-version.
+		preferredRevision = info.Package.Version
+		log.Printf("Using pkg.go.dev latest version %q as the preferred release", preferredRevision)
+	}
+	u.version, err = pkgVersionFromGit(repoDir, u, preferredRevision, forcePrerelease)
+	if err != nil {
+		return nil, fmt.Errorf("get package version from Git: %w", err)
+	}
+
+	// Whatever the revision was, never generate a spec with an empty or
+	// malformed Version field.
+	if err := validateRPMVersion(u.version); err != nil {
+		return nil, fmt.Errorf("get package version from Git: %w", err)
+	}
+
+	log.Printf("Package version is %q\n", u.version)
+
+	// pkgVersionFromGit may select a release tag or a pseudo-version commit that
+	// differs from the tree checked out so far; dependency and tarball discovery
+	// must use the tree that Version and Source0 refer to.
+	selected := ""
+	if u.isRelease {
+		selected = u.tag
+	} else if u.pseudo != "" {
+		selected = u.commitIsh
+	}
+	if selected != "" {
+		cmd := exec.Command("git", "-c", "advice.detachedHead=false", "checkout", selected)
+		cmd.Dir = repoDir
+		cmd.Env = passthroughEnv()
+		cmd.Stderr = os.Stderr
+		log.Println("makeUpstreamSourceTarball: Running", cmd, "in", cmd.Dir)
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("git checkout selected revision %q: %w", selected, err)
+		}
+	}
+
+	// Inspect and clean the tree only now: another checkout could bring back
+	// vendor directories.
 	u.vendorDirs, err = findVendorDirs(repoDir)
 	if err != nil {
 		return nil, fmt.Errorf("find vendor dirs: %w", err)
@@ -880,33 +940,6 @@ func makeUpstreamSourceTarball(requestedPath, revision string, forcePrerelease b
 	if _, err := os.Stat(filepath.Join(repoDir, "Godeps", "_workspace")); !os.IsNotExist(err) {
 		log.Println("Godeps/_workspace detected")
 		u.hasGodeps = true
-	}
-
-	log.Printf("Determining upstream version number\n")
-
-	preferredRevision := revision
-	if preferredRevision == "" && info != nil {
-		preferredRevision = info.Package.Version
-		log.Printf("Using pkg.go.dev latest version %q as the preferred release", preferredRevision)
-	}
-	u.version, err = pkgVersionFromGit(repoDir, u, preferredRevision, forcePrerelease)
-	if err != nil {
-		return nil, fmt.Errorf("get package version from Git: %w", err)
-	}
-
-	log.Printf("Package version is %q\n", u.version)
-
-	if u.isRelease && u.tag != "" {
-		// pkgVersionFromGit may select a release tag different from the revision
-		// passed by the user; dependency and tarball discovery must use that tree.
-		cmd := exec.Command("git", "-c", "advice.detachedHead=false", "checkout", u.tag)
-		cmd.Dir = repoDir
-		cmd.Env = passthroughEnv()
-		cmd.Stderr = os.Stderr
-		log.Println("makeUpstreamSourceTarball: Running", cmd, "in", cmd.Dir)
-		if err := cmd.Run(); err != nil {
-			return nil, fmt.Errorf("git checkout release tag %q: %w", u.tag, err)
-		}
 	}
 
 	if info == nil {
