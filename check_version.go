@@ -23,8 +23,39 @@ var (
 	// so that '-' can be replaced with '~' in pkgVersionFromGit.
 	uversionPrereleaseRegexp = regexp.MustCompile(`(\d)[_\.\-\+]?(RC|rc|pre|dev|beta|alpha)[.]?(\d*)$`)
 
+	// rpmVersionRegexp is the subset of RPM Version strings accepted for
+	// generated specs: it must start with a digit and may only contain
+	// alphanumerics and the RPM-legal punctuation . _ + ~ ^ (no "-", which
+	// separates Version from Release).
+	rpmVersionRegexp = regexp.MustCompile(`^[0-9][0-9A-Za-z._+~^]*$`)
+
 	packagingDateNow = time.Now
 )
+
+// validateRPMVersion reports why version cannot be used as the Version field
+// of a generated RPM spec. An empty version is always rejected.
+func validateRPMVersion(version string) error {
+	if version == "" {
+		return fmt.Errorf("RPM Version is empty")
+	}
+	if !rpmVersionRegexp.MatchString(version) {
+		return fmt.Errorf("RPM Version %q must start with a digit and contain only letters, digits and . _ + ~ ^", version)
+	}
+	return nil
+}
+
+// versionFromTag mangles a release tag into an upstream version: a leading
+// non-numeric prefix such as "v" is dropped and a pre-release suffix such as
+// "-rc1" becomes "~rc1". The result is not guaranteed to be a valid RPM
+// version; callers must check it with validateRPMVersion.
+func versionFromTag(tag string) string {
+	return strings.TrimLeftFunc(
+		uversionPrereleaseRegexp.ReplaceAllString(tag, "$1~$2$3"),
+		func(r rune) bool {
+			return !unicode.IsNumber(r)
+		},
+	)
+}
 
 func packagingDateString() string {
 	return packagingDateNow().Format("20060102")
@@ -59,7 +90,7 @@ func isGitCommit(gitdir, rev string) bool {
 // pkgVersionFromGit determines the actual version to be packaged
 // from the git repository status and user preference.
 // Besides returning the upstream version, the "upstream" struct fields
-// u.version, u.commitID, u.commitIsh, u.hasRelease and u.isRelease are also set.
+// u.version, u.commitID, u.commitIsh, u.pseudo, u.hasRelease and u.isRelease are also set.
 // `preferredRev` should be empty if there are no user preferences.
 // TODO: also support other VCS
 func pkgVersionFromGit(gitdir string, u *upstream, preferredRev string, forcePrerelease bool) (string, error) {
@@ -79,17 +110,26 @@ func pkgVersionFromGit(gitdir string, u *upstream, preferredRev string, forcePre
 		if _, err := cmd.Output(); err != nil {
 			return "", fmt.Errorf("git revision %q: %w", commit, err)
 		}
+		// A Go pseudo-version contains hyphens, which RPM forbids in Version.
+		// The source stays pinned by commitIsh, not by the converted version.
+		version, err := rpmModuleVersion(preferredRev, packagingDateString())
+		if err != nil {
+			return "", fmt.Errorf("convert pseudo-version %q to an RPM Version: %w", preferredRev, err)
+		}
 		u.commitIsh = commit
-		u.version = strings.TrimPrefix(preferredRev, "v")
+		u.pseudo = preferredRev
+		u.version = version
 		return u.version, nil
 	}
 
 	// If the user specifies a valid tag as the preferred revision, that tag should be used without additional heuristics.
+	explicitTag := false
 	for _, candidate := range preferredRevisionCandidates(preferredRev) {
 		cmd = exec.Command("git", "tag", "--list", candidate)
 		cmd.Dir = gitdir
 		if out, err := cmd.Output(); err == nil && slices.Contains(strings.Fields(string(out)), candidate) {
 			latestTag = candidate
+			explicitTag = true
 			break
 		}
 	}
@@ -109,6 +149,16 @@ func pkgVersionFromGit(gitdir string, u *upstream, preferredRev string, forcePre
 		cmd.Dir = gitdir
 		if out, err := cmd.Output(); err == nil {
 			latestTag = strings.TrimSpace(string(out))
+		}
+	}
+
+	// A tag found by "git describe" is only a guess of the latest release; if
+	// it cannot be turned into a valid RPM Version, package a commit snapshot
+	// instead of failing. A tag the user asked for is never replaced silently.
+	if len(latestTag) > 0 && !explicitTag && !forcePrerelease {
+		if err := validateRPMVersion(versionFromTag(latestTag)); err != nil {
+			log.Printf("WARNING: Latest tag %q cannot be used as a release version (%v); packaging a commit snapshot instead\n", latestTag, err)
+			latestTag = ""
 		}
 	}
 
@@ -144,18 +194,19 @@ func pkgVersionFromGit(gitdir string, u *upstream, preferredRev string, forcePre
 		u.commitIsh = latestTag
 
 		// Mangle latestTag into upstream_version
-		// TODO: Move to function and write unit test?
-		u.version = strings.TrimLeftFunc(
-			uversionPrereleaseRegexp.ReplaceAllString(latestTag, "$1~$2$3"),
-			func(r rune) bool {
-				return !unicode.IsNumber(r)
-			},
-		)
+		u.version = versionFromTag(latestTag)
 
 		if forcePrerelease {
 			log.Printf("INFO: Force packaging master (prerelease) as requested by user")
 			// Fallthrough to package @master (prerelease)
 		} else {
+			if explicitTag {
+				// Fail instead of returning an empty or malformed version, and
+				// instead of packaging some other version than the requested one.
+				if err := validateRPMVersion(u.version); err != nil {
+					return "", fmt.Errorf("git tag %q cannot be converted to a valid RPM Version: %w; use a release tag such as v1.2.3, a commit or a pseudo-version", latestTag, err)
+				}
+			}
 			u.isRelease = true
 			return u.version, nil
 		}

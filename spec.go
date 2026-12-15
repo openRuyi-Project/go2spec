@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -207,6 +208,8 @@ func writeSpec(dir, gopkg, openRuyiSrc, openRuyiLib, openRuyiProgram, version st
 	fmt.Fprintf(f, "%%description\n")
 	fmt.Fprintf(f, "%s\n\n", strings.TrimRight(longdescription, "\n"))
 
+	writeRPMVendorRemoval(f, specVendorDirs(u.vendorDirs), pkgType != typeLibrary)
+
 	// %files
 	writeRPMFilesSection(f, openRuyiSrc, openRuyiLib, openRuyiProgram, pkgType, metadata.assetFiles)
 
@@ -215,6 +218,64 @@ func writeSpec(dir, gopkg, openRuyiSrc, openRuyiLib, openRuyiProgram, version st
 	fmt.Fprintf(f, "%%autochangelog\n\n")
 
 	return nil
+}
+
+// specVendorDirs returns the vendor directories to remove in the spec, as
+// sorted slash-separated paths relative to the source root. Directories below
+// testdata are test fixtures and are kept; a vendor directory inside another
+// one is covered by removing the outer one.
+func specVendorDirs(dirs []string) []string {
+	var out []string
+	for _, dir := range dirs {
+		dir = filepath.ToSlash(filepath.Clean(dir))
+		if dir == "." || slices.Contains(strings.Split(dir, "/"), "testdata") {
+			continue
+		}
+		out = append(out, dir)
+	}
+	sort.Strings(out)
+	kept := out[:0]
+	for _, dir := range out {
+		if len(kept) > 0 && strings.HasPrefix(dir, kept[len(kept)-1]+"/") {
+			continue
+		}
+		kept = append(kept, dir)
+	}
+	return kept
+}
+
+// specShellPath quotes path for the shell when needed and escapes "%" so
+// that RPM does not expand it as a macro.
+func specShellPath(path string) string {
+	path = strings.ReplaceAll(path, "%", "%%")
+	if regexp.MustCompile(`^[A-Za-z0-9._/+-]+$`).MatchString(path) {
+		return path
+	}
+	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+}
+
+// writeRPMVendorRemoval removes the vendor directories that go2spec found and
+// left out of the dependency analysis. Source0 names the upstream archive,
+// which still contains them; the Go macros build in GOPATH mode, where any
+// vendor directory takes effect, and the golangmodules BuildSystem installs the
+// whole source tree. Program builds also clean the GOPATH copy that the golang
+// BuildSystem makes during %prep, as openRuyi specs do by hand.
+func writeRPMVendorRemoval(f *os.File, dirs []string, program bool) {
+	if len(dirs) == 0 {
+		return
+	}
+	paths := make([]string, 0, 2*len(dirs))
+	for _, dir := range dirs {
+		paths = append(paths, specShellPath(dir))
+	}
+	if program {
+		for _, dir := range dirs {
+			paths = append(paths, "%{_builddir}/go/src/%{go_import_path}/"+specShellPath(dir))
+		}
+	}
+	fmt.Fprintf(f, "%%prep -a\n")
+	fmt.Fprintf(f, "# Use the distribution-provided dependencies instead of the vendored copies.\n")
+	fmt.Fprintf(f, "rm -rf %s\n\n", strings.Join(paths, " "))
 }
 
 func writeRPMConflicts(f *os.File, conflicts []string) {

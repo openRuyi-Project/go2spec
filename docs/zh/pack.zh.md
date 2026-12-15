@@ -47,6 +47,13 @@ go2spec pack golang.org/x/net
     允许未知 hoster 参与包名生成，生成结果必须人工检查
 ```
 
+### 参数限制
+
+- `-combine` 不能与 `-git_revision`、`-force_prerelease`、`-list`、`-program_package_name`、`-allow_unknown_hoster`、`-provides`、`-repo_url`、`-conflicts` 混用。
+- `-combine` 仅支持 library 包类型：不传 `-type`，或使用 `-type library`。
+- `-package_name`、`-package_version`、`-license` 和 `-url` 是 `-combine` 的选项，不带 `-combine` 时会被拒绝。
+- `-provides`、`-repo_url` 和 `-conflicts` 均要求只提供一个 package 参数，且不能与 `-list` 混用。
+
 ## 输出
 
 执行成功后会在当前目录创建：
@@ -57,6 +64,8 @@ go2spec pack golang.org/x/net
 
 如果目标 package 目录已存在且非空，go2spec 会停止执行，以避免覆盖已有工作。
 
+依赖分析会忽略上游的 `vendor/` 目录。源码中含有 `vendor/` 时，spec 会生成 `%prep -a` 段，用 `rm -rf` 逐一删除这些目录，使构建和安装的源码都改用发行版提供的依赖包：Go 宏在 GOPATH 模式下构建，任何层级的 vendor 目录都会生效，库包还会安装整个源码树。程序包的 spec 还会删除 golang BuildSystem 复制到 GOPATH 中的那份。`testdata` 下的 vendor 目录是测试数据，会保留。`Source0` 指向的上游归档仍包含这些目录，只清理本地归档并不能改变实际构建的内容。
+
 ## 包类型
 
 - `library`，适合 Go library module
@@ -65,6 +74,19 @@ go2spec pack golang.org/x/net
 - `program+library`，适合以程序为主，同时需要库子包的项目
 
 不传 `-type` 时，go2spec 会根据 pkg.go.dev package 元数据和本地 `go list` 输出推断类型。
+
+## Revision 与版本选择
+
+RPM 的 `Version:` 由所打包的 Git revision 决定：
+
+| 输入 | 生成的 `Version:` |
+|---|---|
+| SemVer tag，如 `v1.2.3` | `1.2.3`；预发布版本如 `v1.2.3-rc1` 变为 `1.2.3~rc1` |
+| Pseudo-version | 转换为 RPM snapshot 版本，并打包其对应 commit：`v0.0.0-<时间>-<hash>` 变为 `0+git<打包日期>.<短 hash>`，`v1.2.4-0.<时间>-<hash>` 变为 `1.2.4~git<打包日期>.<短 hash>` |
+| Branch、commit 或 `-force_prerelease` | Commit snapshot：`0+git<打包日期>.<短 hash>`（若某个版本 tag 恰好指向该 branch 或 commit，则使用该 tag） |
+| 未指定 revision | 含数字的最新 tag，否则使用 commit snapshot |
+
+显式指定的 tag 不会被其他版本悄悄替换。如果它无法转换为有效的 RPM Version（例如 `nightly`、`v1.2.3-foo`），`pack` 会报错并指出该 tag，请改用正式版本 tag、commit 或 pseudo-version。若 tag 只是自动选出的“最新 tag”且无法转换，则会输出警告并跳过，改为打包当前检出 revision 的 commit snapshot。写出 spec 之前，最终的 `Version:` 必须非空、以数字开头，且只包含字母、数字和 `. _ + ~ ^`。Pseudo-version 同样适用；预发布标签含连字符的 pseudo-version（如 `v1.2.3-alpha-beta.0.<时间>-<hash>`）会明确报错。
 
 ## 自定义 RPM Provides
 
@@ -103,6 +125,16 @@ go2spec pack -type library -provides github.com/yeongaori/discordgo-fork github.
 
 当上游项目的 `go.mod` 含有实际生效的远程 `replace` 指令时，`pack` 会将被替换模块及其子包的依赖映射为替换目标对应的 `go(...)` capability，写入 `BuildRequires:` 和适用的 `Requires:`。
 
+支持范围：
+
+- 只读取被打包 Module 根目录 `go.mod` 中的 `replace` 指令，并通过 Go module graph（`GOWORK=off`）解析，因此只有实际生效的指令才会被处理；依赖项自身 `go.mod` 里的 `replace` 和 `go.work` 文件会被忽略。
+- 远程替换目标必须是有效的 module 路径，并使用 Canonical 固定版本，如 `v1.2.3` 或 pseudo-version；否则（如 `v1.2`）当项目导入了被替换 module 的 package 时会被拒绝。
+- 不支持本地路径替换（`=> ./dir`）：当项目导入了被替换 module 的 package 时，会明确报错；项目未导入的替换会被忽略。
+- 仅修改版本、不修改 Module 路径的 `replace`（`X v1.0.0 => X v1.1.0`）沿用原 Module 路径作为 capability，不引入新的替换路径，版本也不会写入 RPM 依赖。
+- 当 `replace` 可能生效、但无法确定被导入 package 所属的 Module 时，`pack` 会报错，而不是丢弃该依赖。
+- `-list` 的 go.mod 文件会拒绝 `replace`、`exclude` 和 `retract`。
+- `-combine` 另有更严格的规则：拒绝远程替换，仅接受部分本地替换，见[首版支持边界](#首版支持边界)。
+
 以公开项目 `github.com/sipeed/picoclaw`（将 `github.com/bwmarrin/discordgo` 替换为 `github.com/yeongaori/discordgo-fork`）为例，完整工作流程如下：
 
 ```bash
@@ -115,6 +147,10 @@ go2spec pack -type library \
 # 2. 打包 picoclaw：自动按 replace 生成 BuildRequires: go(github.com/yeongaori/discordgo-fork)
 go2spec pack github.com/sipeed/picoclaw
 ```
+
+### 嵌套 Module
+
+一个 Go 仓库可以包含多个独立发布、import path 前缀相同的 Module，例如 `example.org/mono` 和 `example.org/mono/sdk`。`pack` 不会仅因为 import path 以根 Module 路径开头就把它当作内部依赖，而是询问 Go 命令实际由哪个 Module 提供该 package：根 Module 自己的 package 不算依赖；独立嵌套 Module 的 package 作为外部依赖保留，并在 `go(...)` 中使用该 Module 自己的路径（或其 `replace` 目标）。无法确定归属时（例如导入了嵌套 Module 却没有写入 `go.mod`），`pack` 会明确报错。
 
 ## 多个 module 分别选版本，合成一个 RPM
 
