@@ -34,10 +34,10 @@ macro_version=$(rpm -q --qf '%{VERSION}' go-rpm-macros) || blocked 'cannot ident
 [[ "$macro_version" =~ ^[A-Za-z0-9._+~^]+$ ]] || blocked 'unsupported RPM version text'
 # Only the checked literal version is inserted into this constant Lua expression;
 # no spec text, RPM macros from a source tree, or arbitrary Lua is evaluated.
-comparison=$(rpm --eval "%{lua:print(rpm.vercmp('$macro_version', '0.3'))}") || blocked 'native RPM version comparison failed'
+comparison=$(rpm --eval "%{lua:print(rpm.vercmp('$macro_version', '0.4'))}") || blocked 'native RPM version comparison failed'
 case "$comparison" in
     0|1) ;;
-    -1) blocked 'installed macros do not satisfy go-rpm-macros >= 0.3; prerelease 0.3~rc2 is not 0.3' ;;
+    -1) blocked 'installed macros do not satisfy go-rpm-macros >= 0.4' ;;
     *) blocked 'cannot compare the installed macro version with native RPM' ;;
 esac
 rpm -V go-rpm-macros || blocked 'installed macro files differ from their RPM; use a clean build environment'
@@ -53,7 +53,7 @@ rpm -q --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH} source=%{SOURCERP
 rpm -qf -- "$(command -v rpmbuild)" "$(command -v rpm2cpio)" "$(command -v go)" > "$work/tool-owners.txt"
 GO111MODULE=off go version > "$work/go-version.txt"
 source_root=$(rpm --eval '%{go_sys_gopath}')
-license_root=$(rpm --eval '%{_licensedir}')
+license_root=$(rpm --eval '%{_defaultlicensedir}')
 [[ "$source_root" =~ ^/[A-Za-z0-9_./-]+$ && "$license_root" =~ ^/[A-Za-z0-9_./-]+$ ]] || fail 'expected installed Go and license path macros are unavailable'
 printf '%s\n' "$source_root" > "$work/go-source-root.txt"
 sha256sum "$work/SPECS/$package.spec" "$work/SOURCES/"*.zip "$work/expected-provides.txt" "$work/expected-tests.txt" > "$work/inputs.sha256"
@@ -80,18 +80,24 @@ grep '/\.goipath$' "$work/payload-files.txt" | sort > "$work/markers-actual.txt"
 : > "$work/markers-expected.txt"
 
 index=0
+marker_count=0
 while read -r capability operator version extra; do
     [[ "$capability" =~ ^go\([A-Za-z0-9_./-]+\)$ && "$operator" == = && "$version" =~ ^[0-9.]+$ && -z "$extra" ]] || fail 'invalid expected Provides row'
     import_path=${capability#go(}
     import_path=${import_path%)}
+    index=$((index + 1))
+    # The module root has no package: the spec provides it explicitly, and the
+    # comparison of all markers below checks that the macro wrote none for it.
+    [[ "$import_path" != "$import_root" ]] || continue
     marker="$source_root/$import_path/.goipath"
     printf '%s\n' "$marker" >> "$work/markers-expected.txt"
     rpm2cpio "$rpm_file" | cpio -i --to-stdout --quiet ".$marker" > "$work/marker-$index.actual"
     printf 'version:%s\n' "$version" > "$work/marker-$index.expected"
     cmp "$work/marker-$index.expected" "$work/marker-$index.actual"
-    index=$((index + 1))
+    marker_count=$((marker_count + 1))
 done < "$work/provides-expected.txt"
-[[ $index == 4 ]] || fail 'expected four distinct library capabilities in this fixture'
+[[ $index == 5 ]] || fail 'expected five distinct library capabilities in this fixture'
+[[ $marker_count == 4 ]] || fail 'expected four generated markers in this fixture'
 sort -o "$work/markers-expected.txt" "$work/markers-expected.txt"
 diff -u "$work/markers-expected.txt" "$work/markers-actual.txt"
 
@@ -130,7 +136,7 @@ for index in 0 1; do
     done < "$work/module-$index-members.txt"
 
     # Both license copies must survive RPM's %license handling independently.
-    mapfile -t licenses < <(grep -F "$license_root/" "$work/payload-files.txt" | grep "/module-$index/LICENSE$")
+    mapfile -t licenses < <(grep -F "$license_root/" "$work/payload-files.txt" | grep -x -F "$license_root/$package/$module_path/LICENSE")
     [[ ${#licenses[@]} == 1 ]] || fail "missing/ambiguous license copy for module-$index"
     rpm2cpio "$rpm_file" | cpio -i --to-stdout --quiet ".${licenses[0]}" > "$work/license-$index.actual"
     unzip -p "$archive" "${prefix}LICENSE" > "$work/license-$index.expected"
@@ -150,4 +156,4 @@ done < "$work/expected-tests.txt"
 [[ $count == 4 ]] || fail 'expected four fixture tests'
 sha256sum -c "$work/inputs.sha256" > "$work/inputs-unchanged.txt"
 sha256sum "$rpm_file" > "$work/binary-rpm.sha256"
-printf 'PASS: native build, four package versions, payload markers, licenses and tests verified.\nArtifacts: %s\n' "$work"
+printf 'PASS: native build, five capabilities, four payload markers, licenses and tests verified.\nArtifacts: %s\n' "$work"

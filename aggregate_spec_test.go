@@ -12,23 +12,13 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	modzip "golang.org/x/mod/zip"
 )
 
-func aggregateSpecSection(t *testing.T, spec, start, end string) string {
-	t.Helper()
-	_, body, ok := strings.Cut(spec, "\n%"+start+"\n")
-	if !ok {
-		t.Fatalf("missing %%%s section", start)
-	}
-	body, _, ok = strings.Cut(body, "\n%"+end+"\n")
-	if !ok {
-		t.Fatalf("missing %%%s boundary", end)
-	}
-	return body
-}
-
-// This exercises the generated shell with real unzip, SHA256 and Go commands.
-// It is a source-layout test, not an RPM/installed-macro/header acceptance test.
+// This checks that the modules form one working source tree once placed at
+// their import paths, as the golangmodules %prep of go-rpm-macros does. It is
+// not an RPM/installed-macro/header acceptance test.
 func TestAggregateSpecOfflineSourceLayout(t *testing.T) {
 	for _, count := range []int{2, 3} {
 		t.Run(strconv.Itoa(count)+"-modules", func(t *testing.T) {
@@ -50,7 +40,6 @@ func testAggregateSpecOfflineSourceLayout(t *testing.T, count int) {
 		t.Fatal(err)
 	}
 	wantSources := make(map[string]string)
-	wantLicenses := make(map[string]string)
 	for i, mod := range req.Modules {
 		files := map[string]string{
 			"go.mod":            "module " + mod.Path + "\n\ngo 1.18\n",
@@ -64,9 +53,6 @@ func testAggregateSpecOfflineSourceLayout(t *testing.T, count int) {
 		for name, data := range files {
 			wantSources[mod.Path+"/"+name] = data
 		}
-		for _, name := range []string{"LICENSE", "NOTICE", "legal/LICENSE.txt"} {
-			wantLicenses[fmt.Sprintf("module-%d/%s", i, name)] = files[name]
-		}
 	}
 	output := prepareAggregateTestArtifacts(t, req, t.TempDir())
 	data, err := os.ReadFile(filepath.Join(output, req.Name+".spec"))
@@ -74,7 +60,7 @@ func testAggregateSpecOfflineSourceLayout(t *testing.T, count int) {
 		t.Fatal(err)
 	}
 	spec := string(data)
-	if strings.Count(spec, "%go_generate_provides ") != 1 || strings.Contains(spec, "Provides:") || strings.Contains(spec, "go_submodules_file") {
+	if strings.Contains(spec, "%go_generate_provides") || strings.Contains(spec, "Provides:") || strings.Contains(spec, "go_submodules_file") {
 		t.Fatal("wrong auto-Provides interface")
 	}
 	if strings.Contains(spec, "ver_module") || strings.Contains(spec, "sha256sum -c") {
@@ -98,55 +84,19 @@ func testAggregateSpecOfflineSourceLayout(t *testing.T, count int) {
 	if err != nil || string(again) != spec {
 		t.Fatalf("argument order changed generated spec: %v", err)
 	}
-	goCommand, err := exec.LookPath("go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	layout, buildroot := filepath.Join(t.TempDir(), "layout with spaces"), t.TempDir()
-	if err := os.Mkdir(layout, 0755); err != nil {
-		t.Fatal(err)
-	}
-	replacements := []string{
-		"%setup -q -c -T", ": # layout directory already exists",
-		"%{go_import_path}", req.Root, "%{version}", req.Version,
-		"%{buildroot}", buildroot, "%{go_sys_gopath}", "/usr/share/gocode/src",
-		"%{gopath}", t.TempDir(), "%{__go}", strconv.Quote(goCommand), "%{go_test_flags_default}", "-v",
-	}
-	// Source paths may contain spaces or quotes.
-	sources := filepath.Join(t.TempDir(), "Sources with spaces ' quoted")
-	if err := os.Mkdir(sources, 0755); err != nil {
-		t.Fatal(err)
-	}
+	gopath := filepath.Join(t.TempDir(), "gopath with spaces")
 	for i, mod := range req.Modules {
-		name := fmt.Sprintf("module-%d-%s.zip", i, mod.Version)
-		zip, err := os.ReadFile(filepath.Join(output, name))
-		if err != nil {
+		zip := filepath.Join(output, fmt.Sprintf("module-%d-%s.zip", i, mod.Version))
+		if err := modzip.Unzip(filepath.Join(gopath, "src", filepath.FromSlash(mod.Path)), mod, zip); err != nil {
 			t.Fatal(err)
 		}
-		aggregateWriteFile(t, filepath.Join(sources, name), zip)
-		replacements = append(replacements, "%{SOURCE"+strconv.Itoa(i)+"}", filepath.Join(sources, name))
 	}
-	expand := strings.NewReplacer(replacements...)
-	run := func(dir, body string) ([]byte, error) {
-		cmd := exec.Command("bash", "-eu", "-c", expand.Replace(body))
-		cmd.Dir = dir
-		return cmd.CombinedOutput()
-	}
-	prep := aggregateSpecSection(t, spec, "prep", "build")
-	if out, err := run(layout, prep); err != nil {
-		t.Fatalf("prep: %v\n%s", err, out)
-	}
-	install := aggregateSpecSection(t, spec, "install", "check")
-	// The macro itself must be validated in openRuyi, not replaced with a
-	// mock that claims to verify its marker/payload/header behavior.
-	install = strings.Replace(install, "%go_generate_provides -i %{go_import_path} -v %{version}\n", "", 1)
-	if out, err := run(layout, install); err != nil {
-		t.Fatalf("install layout: %v\n%s", err, out)
-	}
-	aggregateAssertTree(t, filepath.Join(layout, "gopath", "src"), wantSources)
-	aggregateAssertTree(t, filepath.Join(buildroot, "usr/share/gocode/src"), wantSources)
-	aggregateAssertTree(t, filepath.Join(layout, "licenses"), wantLicenses)
-	if out, err := run(layout, aggregateSpecSection(t, spec, "check", "files")); err != nil {
+	aggregateAssertTree(t, filepath.Join(gopath, "src"), wantSources)
+	cmd := exec.Command("go", "test", "-count=1", "-v", req.Root+"/...")
+	cmd.Dir = filepath.Join(gopath, "src", filepath.FromSlash(req.Root))
+	// os/exec uses the last occurrence of a duplicate environment key.
+	cmd.Env = append(combinedGoEnv(gopath), "GO111MODULE=off", "GOPATH="+gopath, "GOPROXY=off", "GOSUMDB=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("offline Go check: %v\n%s", err, out)
 	} else if strings.Count(string(out), "--- PASS: TestValue") != count {
 		t.Fatalf("not all modules' tests ran:\n%s", out)
@@ -199,7 +149,7 @@ func TestAggregateSpecRejectsUnsafeSourceFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"filename", "hash", "license", "source-url"} {
+	for _, field := range []string{"filename", "hash", "license", "source-url", "not-proxy-zip"} {
 		t.Run(field, func(t *testing.T) {
 			bad := plan
 			bad.Sources = append([]moduleSource(nil), plan.Sources...)
@@ -209,9 +159,14 @@ func TestAggregateSpecRejectsUnsafeSourceFields(t *testing.T) {
 			case "hash":
 				bad.Sources[0].SHA256 = "not-a-file-checksum"
 			case "license":
-				bad.Sources[0].LicenseFiles = []string{"../../outside"}
+				// go-rpm-macros does not collect these, so %license would be empty.
+				for i := range bad.Sources {
+					bad.Sources[i].LicenseFiles = []string{"testdata/LICENSE", "_vendor/LICENSE", "license.go"}
+				}
 			case "source-url":
 				bad.Sources[0].SourceURL = "https://user:secret@example.test/source.zip#/module.zip"
+			case "not-proxy-zip":
+				bad.Sources[0].SourceURL = "https://example.test/archive/v1.2.3.zip#/" + bad.Sources[0].FileName
 			}
 			if _, err := renderAggregateSpec(bad); err == nil {
 				t.Fatal("unsafe source field accepted")

@@ -32,6 +32,8 @@ type aggregateRequest struct {
 	// SkipTests lists import paths, or prefixes ending in "/...", that %check
 	// leaves out.
 	SkipTests []string
+	// SkipVet disables the go vet checks that go test runs in %check.
+	SkipVet bool
 }
 
 func (r aggregateRequest) skipsTests(importPath string) bool {

@@ -384,6 +384,9 @@ func TestWriteSpecCustomProvidesPreservesImportIdentity(t *testing.T) {
 			got := generate(custom)
 			oldProvides := "Provides:       go(" + original + ") = %{version}\n"
 			newProvides := "Provides:       go(" + custom + ") = %{version}\n"
+			// Without source, autoProvides is false and the default is written.
+			const note = "# No importable Go package is installed at this path, so the macro does not generate it.\n"
+			baseline = strings.Replace(baseline, note, "", 1)
 			if strings.Count(baseline, oldProvides) != 1 || strings.Count(got, newProvides) != 1 {
 				t.Fatal("expected exactly one default or custom library capability")
 			}

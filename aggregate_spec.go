@@ -42,13 +42,24 @@ func renderAggregateSpec(plan aggregatePlan) ([]byte, error) {
 	for _, source := range plan.Sources {
 		p("%s %s\n", source.Module.Path, source.RPMVersion)
 	}
-	p("}\n\n")
-	p("Name:           %s\n", plan.Request.Name)
+	p("}\n")
+	exact, globs := aggregateTestExclusions(plan.Request.SkipTests)
+	if len(exact) != 0 || len(globs) != 0 {
+		p("\n# %%check leaves out the tests of these packages.\n")
+		if len(exact) != 0 {
+			p("%%global go_test_exclude %s\n", strings.Join(exact, " "))
+		}
+		if len(globs) != 0 {
+			p("%%global go_test_exclude_glob %s\n", strings.Join(globs, " "))
+		}
+	}
+	p("\nName:           %s\n", plan.Request.Name)
 	p("Version:        %s\n", plan.Request.Version)
 	p("Release:        %%autorelease\n")
 	p("Summary:        Go library sources for %s\n", plan.Request.Root)
 	p("License:        %s\n", plan.License)
 	p("URL:            %s\n", plan.Request.URL)
+	collectsLicense := false
 	for i, source := range plan.Sources {
 		sourceURL, err := url.Parse(source.SourceURL)
 		if !specSourcePathPattern.MatchString(source.FileName) || filepath.Base(source.FileName) != source.FileName ||
@@ -56,14 +67,30 @@ func renderAggregateSpec(plan aggregatePlan) ([]byte, error) {
 			sourceURL.Fragment != "/"+source.FileName {
 			return nil, fmt.Errorf("%s: invalid Source URL, filename or SHA256", source.Module.Path)
 		}
+		// The golangmodules %prep of go-rpm-macros only unpacks Sources whose
+		// URL names a module proxy ZIP.
+		if !moduleProxyZipPattern.MatchString(sourceURL.EscapedPath()) {
+			return nil, fmt.Errorf("%s: Source URL is not a Go module proxy ZIP", source.Module.Path)
+		}
+		for _, license := range source.LicenseFiles {
+			collectsLicense = collectsLicense || macroCollectsLicense(license)
+		}
 		p("# Module: %s@%s\n", source.Module.Path, source.Module.Version)
 		p("#!RemoteAsset:  sha256:%s\n", source.SHA256)
 		p("Source%d:        %s\n", i, source.SourceURL)
 	}
-	p("\nBuildArch:      noarch\nBuildSystem:    golangmodules\n\n")
+	// %license below would match nothing and fail the build.
+	if !collectsLicense {
+		return nil, fmt.Errorf("no license file that go-rpm-macros collects; additional source material requires manual packaging")
+	}
+	p("\nBuildArch:      noarch\nBuildSystem:    golangmodules\n")
+	if plan.Request.SkipVet {
+		p("# Upstream code does not pass the go vet checks that go test runs.\n")
+		p("BuildOption(check):  -vet=off\n")
+	}
+	p("\n")
 	p("BuildRequires:  go >= %s\n", plan.GoVersion)
-	p("BuildRequires:  go-rpm-macros >= 0.3\n")
-	p("BuildRequires:  coreutils\nBuildRequires:  unzip\n")
+	p("BuildRequires:  go-rpm-macros >= 0.4\n")
 	for _, dep := range plan.BuildDeps {
 		p("BuildRequires:  go(%s)\n", dep)
 	}
@@ -85,59 +112,46 @@ func renderAggregateSpec(plan aggregatePlan) ([]byte, error) {
 	for _, source := range plan.Sources {
 		p("- %s %s\n", source.Module.Path, source.Module.Version)
 	}
-	p("\n%%prep\n%%setup -q -c -T\n")
-	for i, source := range plan.Sources {
-		root := fmt.Sprintf("module-%d/%s@%s", i, source.Module.Path, source.Module.Version)
-		if !specSourcePathPattern.MatchString(root) {
-			return nil, fmt.Errorf("%s: unsafe ZIP root", source.Module.Path)
-		}
-		p("\nunzip -q \"%%{SOURCE%d}\" -d module-%d\n", i, i)
-		p("mkdir -p \"gopath/src/%s\"\n", source.Module.Path)
-		p("cp -a \"%s/.\" \"gopath/src/%s/\"\n", root, source.Module.Path)
-		for _, license := range source.LicenseFiles {
-			if !specSourcePathPattern.MatchString(license) || filepath.IsAbs(license) ||
-				filepath.ToSlash(filepath.Clean(license)) != license || strings.HasPrefix(license, "../") {
-				return nil, fmt.Errorf("%s: unsupported license path %q", source.Module.Path, license)
-			}
-			dest := fmt.Sprintf("licenses/module-%d/%s", i, license)
-			p("install -D -p -m 0644 \"%s/%s\" \"%s\"\n", root, license, dest)
-		}
-	}
-	p("\n%%build\n\n")
-	p("%%install\n")
-	p("export GO111MODULE=off GOWORK=off GOTOOLCHAIN=local GOFLAGS= GOEXPERIMENT=\n")
-	p("export GOPROXY=off GOSUMDB=off\n")
-	p("mkdir -p \"%%{buildroot}%%{go_sys_gopath}/%%{go_import_path}\"\n")
-	p("cp -a \"gopath/src/%%{go_import_path}/.\" \"%%{buildroot}%%{go_sys_gopath}/%%{go_import_path}/\"\n")
-	p("%%go_generate_provides -i %%{go_import_path} -v %%{version}\n")
-	p("\n%%check\n")
-	p("export GO111MODULE=off GOWORK=off GOTOOLCHAIN=local GOFLAGS= GOEXPERIMENT=\n")
-	p("export GOPROXY=off GOSUMDB=off\n")
-	p("export GOPATH=\"$PWD/gopath:%%{gopath}\"\n")
-	p("export GOCACHE=\"$PWD/.gocache\"\n")
-	if len(plan.Request.SkipTests) == 0 {
-		p("%%{__go} test %%{go_test_flags_default} \"%%{go_import_path}/...\"\n")
-	} else {
-		patterns := make([]string, 0, len(plan.Request.SkipTests))
-		for _, skip := range plan.Request.SkipTests {
-			prefix, recursive := strings.CutSuffix(skip, "/...")
-			pattern := regexp.QuoteMeta(prefix)
-			if recursive {
-				pattern += "(/.*)?"
-			}
-			patterns = append(patterns, pattern)
-		}
-		// Without package arguments, go test would test the build directory,
-		// which holds no package. grep exits 1 if every package is skipped.
-		// Skipped packages may lack dependencies, so list tolerates errors with
-		// -e; go test still reports those of the remaining packages.
-		p("packages=$(%%{__go} list -e \"%%{go_import_path}/...\")\n")
-		p("packages=$(echo \"$packages\" | grep -v -x -E '%s' || test $? -eq 1)\n", strings.Join(patterns, "|"))
-		p("if [ -n \"$packages\" ]; then\n")
-		p("  %%{__go} test %%{go_test_flags_default} $packages\n")
-		p("fi\n")
-	}
-	p("\n%%files\n%%license licenses/\n%%{go_sys_gopath}/%%{go_import_path}\n")
+	// go-rpm-macros 0.4 assembles the module ZIPs below %{go_import_path} in
+	// %prep, installs them, generates Provides and runs the tests.
+	p("\n%%files\n%%license _go_licenses/*\n%%{go_sys_gopath}/%%{go_import_path}\n")
 	p("\n%%changelog\n%%autochangelog\n")
 	return b.Bytes(), nil
+}
+
+// moduleProxyZipPattern matches what go-rpm-macros treats as a module ZIP.
+var moduleProxyZipPattern = regexp.MustCompile(`/@v/[^/#]+\.zip$`)
+
+// aggregateTestExclusions turns -skip_tests patterns into the exact and glob
+// exclusion lists of the golangmodules %check. Import roots contain no glob
+// characters, so a path is a glob that matches only itself. When both kinds
+// are needed, only the glob list is used, so that one macro holds them all.
+func aggregateTestExclusions(skips []string) (exact, globs []string) {
+	for _, skip := range skips {
+		if prefix, recursive := strings.CutSuffix(skip, "/..."); recursive {
+			globs = append(globs, prefix, prefix+"/*")
+		} else {
+			exact = append(exact, skip)
+		}
+	}
+	if len(globs) != 0 {
+		return nil, append(exact, globs...)
+	}
+	return exact, nil
+}
+
+// macroCollectsLicense reports whether go-rpm-prep-modules copies this license
+// file of a module to _go_licenses: it skips testdata, directories starting
+// with an underscore, and Go files.
+func macroCollectsLicense(file string) bool {
+	if strings.HasSuffix(file, ".go") {
+		return false
+	}
+	dirs := strings.Split(file, "/")
+	for _, dir := range dirs[:len(dirs)-1] {
+		if dir == "testdata" || strings.HasPrefix(dir, "_") {
+			return false
+		}
+	}
+	return true
 }
