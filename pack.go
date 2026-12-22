@@ -51,6 +51,7 @@ type upstream struct {
 	remote       string          // git remote, set to short hostname if upstream git history is included
 	firstMain    string          // import path of the first main package within repo, if any
 	packageName  string          // package name from pkgsite or the downloaded source
+	autoProvides bool            // whether go-rpm-macros generates go(importPath) from the source
 	vendorDirs   []string        // all vendor sub directories, relative to the repo directory
 	repoDeps     []string        // all non-stdlib imports needed for build or tests
 	repoRunDeps  []string        // non-stdlib imports needed by normal builds, excluding test-only imports
@@ -937,6 +938,15 @@ func makeUpstreamSourceTarball(requestedPath, revision string, forcePrerelease b
 		return nil, fmt.Errorf("find dependencies: %w", err)
 	}
 
+	importPath := requestedPath
+	if u.importPath != "" {
+		importPath = u.importPath
+	}
+	u.autoProvides, err = u.generatesProvides(gopath, repoDir, importPath)
+	if err != nil {
+		return nil, fmt.Errorf("find package %q in source: %w", importPath, err)
+	}
+
 	if info == nil {
 		m := readSpecMetadata(requestedPath, repoDir)
 		u.metadata = &m
@@ -1200,6 +1210,8 @@ func mainPack(args []string, usage func()) int {
 
 	var combineSkipTests stringListFlag
 	flagSet.Var(&combineSkipTests, "skip_tests", "Import path, or prefix ending in /..., whose tests -combine leaves out of %check; may be repeated")
+	var combineSkipVet bool
+	flagSet.BoolVar(&combineSkipVet, "skip_vet", false, "Run %check of -combine without the go vet checks of go test, for upstream code that go vet rejects")
 
 	// Actual pack starts here
 
@@ -1240,6 +1252,7 @@ func mainPack(args []string, usage func()) int {
 			}
 		}
 		req.SkipTests = combineSkipTests
+		req.SkipVet = combineSkipVet
 		dir, err := os.Getwd()
 		if err != nil {
 			log.Print(err)
@@ -1255,7 +1268,7 @@ func mainPack(args []string, usage func()) int {
 		log.Printf("Created %s; review the spec and external dependencies before building", output)
 		return 0
 	}
-	for _, name := range []string{"package_name", "package_version", "license", "url"} {
+	for _, name := range []string{"package_name", "package_version", "license", "url", "skip_vet"} {
 		if visited[name] {
 			log.Printf("-%s requires -combine", name)
 			return 1

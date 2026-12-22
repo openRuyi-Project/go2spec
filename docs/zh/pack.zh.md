@@ -68,9 +68,15 @@ go2spec pack golang.org/x/net
 
 ## 自定义 RPM Provides
 
-`-provides` 接受一个 Go import path，不包含 `go(...)` 或版本。它替换库包对外声明的
-`Provides: go(...) = %{version}`；源码中的 module 声明、Go imports、`go_import_path`、
-实际安装路径和 RPM 包名保持原有行为。未指定时仍使用原路径。
+构建 RPM 时，go-rpm-macros 会为库中每个可导入的 package 生成 `go(...)`，所以库包的 spec
+通常不需要手写 `Provides`。只有安装后 `go_import_path` 处没有可导入的 package（没有 Go 文件、
+只有测试，或是 `main` package）时，go2spec 才写出一行并附上注释，因为宏会跳过这样的路径。
+整个 Source 都会安装到该路径，所以看的是 Source 的顶层目录，即使请求的是 module 根目录之下的 package。
+`library+program` 和 `program+library` 的 spec 不使用 `golangmodules` BuildSystem，始终手写 `Provides`。
+
+`-provides` 接受一个 Go import path，不包含 `go(...)` 或版本，并为它写出
+`Provides: go(...) = %{version}`。源码中的 module 声明、Go imports、`go_import_path`、
+安装路径和 RPM 包名保持原有行为，宏仍会生成原路径的 Provides。
 
 例如，为公开项目 DiscordGo 声明一个自定义 RPM capability：
 
@@ -143,6 +149,7 @@ go2spec pack \
 | `-package_version <version>` | 显式 RPM `Version`，不含 Epoch/Release，与各 module 的版本分开。 |
 | `-license <expression>` | 可选：人工审查后填写、覆盖**所有**选定源码的许可证表达式；仍要求有实际许可证文件。 |
 | `-skip_tests <import-path>` | 可选，可重复：`%check` 跳过该 package，或以 `/...` 结尾的前缀下的所有 package。只有其测试、命令或 example 需要的依赖不再写入 `BuildRequires`；已交付库的运行时 `Requires` 不会被去掉。 |
+| `-skip_vet` | 可选：`%check` 不执行 `go test` 默认附带的 `go vet` 检查，即写入 `BuildOption(check): -vet=off`。只在上游代码过不了 `go vet` 时使用；测试照常运行。 |
 
 在决定 `module@version` 输入前，维护者可以先分析一个明确固定版本的项目：
 
@@ -172,11 +179,11 @@ Spec 中的 canonical Go Module 版本与 RPM 版本映射分开记录。正式�
 - 忽略 `replace` 和 `exclude`，与 Go 对非主 module 的处理一致：合并包交付的是库源码，使用者解析到的是原 module。遇到 `exclude`、替换为其他 module 或版本、以及指向的本地目录不是被替换 module 自身时会打印警告，因为上游是用那个变体测试的；必须确认 `%check` 用原 module 能通过。`replace` 指向模块源码中不存在的目录（如 `./FORBIDDEN_DEPENDENCY` 这类占位），而所选 package 又导入了被替换 module 时，仍然报错。这与普通 `pack` 不同，后者会把远程 replace 映射为替换目标的 capability。
 - 拒绝没有明确映射的 nested `go.mod`、父子 Source 归属冲突、源码自带 `.goipath` marker，以及通过 `pkg-config` 或链接参数引用外部库的启用状态 Cgo 文件（不引用外部库的 Cgo 只需要 C 工具链，可以接受）。此类情况需人工打包。
 - 只接受保守的普通文件 ZIP 格式；符号链接、特殊权限、越界路径、local/central header 不一致，以及可能让 Go 与系统 `unzip` 对路径/类型产生不同解释的 extra field 都会被拒绝。
-- 目标构建环境需要 `go-rpm-macros >= 0.3`、Go、coreutils 和 unzip。生成 spec 或通过本地布局测试不等于验收通过。
+- 目标构建环境需要 `go-rpm-macros >= 0.4`。spec 中没有 `%prep`、`%build`、`%install` 和 `%check`：go-rpm-macros 的 `golangmodules` BuildSystem 把每个 module ZIP 放到对应的 import 路径，安装源码树，生成 Provides 并运行测试。`-skip_tests` 写成 `go_test_exclude`，含前缀时全部写进 `go_test_exclude_glob`，许可证文件从 `_go_licenses` 打包。生成 spec 或通过本地布局测试不等于验收通过。
 
 ### 原生 RPM 验收
 
-必须在目标 RPM 构建环境中，使用已安装且完整性验证通过的 `go-rpm-macros >= 0.3`，对原样生成的 spec 执行 `rpmbuild -ba` 并正常运行 `%check`。不得使用 `--nodeps`、`--nocheck`、本地源码加载的宏或替代 rpmdb 绕过验收。至少在 `x86_64` 和 `riscv64` 检查：
+必须在目标 RPM 构建环境中，使用已安装且完整性验证通过的 `go-rpm-macros >= 0.4`，对原样生成的 spec 执行 `rpmbuild -ba` 并正常运行 `%check`。不得使用 `--nodeps`、`--nocheck`、本地源码加载的宏或替代 rpmdb 绕过验收。至少在 `x86_64` 和 `riscv64` 检查：
 
 - OBS source service 下载并校验每个带 `#!RemoteAsset` 的固定 Source；构建阶段不联网。
 - 生成的 owning binary RPM 数量、Name、Version、Release 和 Arch 符合预期。

@@ -68,10 +68,19 @@ If `-type` is omitted, go2spec infers the type from pkg.go.dev package metadata 
 
 ## Custom RPM Provides
 
-`-provides` accepts a Go import path without `go(...)` or a version. It replaces the
-library's `Provides: go(...) = %{version}`. Source module declarations, Go imports,
-`go_import_path`, installation paths and RPM names keep their existing behavior.
-Without the flag, the original path is used.
+go-rpm-macros generates `go(...)` for every importable package of a library when the
+RPM is built, so a library spec normally has no handwritten `Provides`. go2spec writes
+one, with a comment, only if no importable package is installed at `go_import_path`
+(no Go files, only tests, or a `main` package), because the macro skips such a path.
+The whole Source is installed there, so this is about the top directory of the Source,
+even when a package below the module root was requested.
+`library+program` and `program+library` specs do not use the `golangmodules` BuildSystem
+and always have a handwritten `Provides`.
+
+`-provides` accepts a Go import path without `go(...)` or a version, and writes
+`Provides: go(...) = %{version}` for it. Source module declarations, Go imports,
+`go_import_path`, installation paths and RPM names keep their existing behavior, and
+the macro still generates the original paths.
 
 For example, assign a custom RPM capability to the public DiscordGo project:
 
@@ -157,6 +166,7 @@ go2spec pack \
 | `-package_version <version>` | Explicit RPM `Version`, without Epoch/Release, kept separate from the Module versions. |
 | `-license <expression>` | Optional license expression reviewed by the maintainer and covering **all** selected sources; actual license files are still required. |
 | `-skip_tests <import-path>` | Optional and repeatable: leave this package, or every package below a prefix ending in `/...`, out of `%check`. Dependencies that only its tests, commands or examples need are not added to `BuildRequires`. Runtime `Requires` of delivered libraries are never dropped. |
+| `-skip_vet` | Optional: run `%check` without the `go vet` checks that `go test` runs by default, by writing `BuildOption(check): -vet=off`. Use it only when upstream code fails `go vet`; tests still run. |
 
 Before deciding which `module@version` inputs to use, maintainers can analyze a project pinned to a specific version:
 
@@ -186,11 +196,11 @@ The spec is published only after every input Source is verified. Existing output
 - `replace` and `exclude` directives are ignored, as Go itself does for every module other than the main one: the combined RPM ships library source, and its users resolve the original modules. A warning is printed for `exclude`, for a `replace` with another module or version, and for a local directory that is not the replaced module itself, because upstream tests against that variant; `%check` must pass with the original module. A `replace` that points at a directory absent from the module source (a tripwire such as `./FORBIDDEN_DEPENDENCY`) is still an error when a selected package imports the replaced module. This differs from single-module `pack`, which maps remote replacements to the replacement's capability.
 - Nested `go.mod` files without an explicit mapping, parent/child Source ownership conflicts, source-provided `.goipath` markers, and enabled Cgo files that name a library through `pkg-config` or linker flags are rejected; Cgo files without one only need the C toolchain and are accepted; these cases require manual packaging.
 - Only conservative ordinary-file ZIPs are accepted. Symlinks, special permissions, path traversal, mismatched local/central headers, and extra fields that could make Go and system `unzip` interpret paths or file types differently are rejected.
-- The target build environment requires `go-rpm-macros >= 0.3`, Go, coreutils and unzip. Spec generation or a local layout test is not acceptance.
+- The target build environment requires `go-rpm-macros >= 0.4`. The spec has no `%prep`, `%build`, `%install` or `%check`: the `golangmodules` BuildSystem of go-rpm-macros places each module ZIP at its import path, installs the tree, generates the Provides and runs the tests. `-skip_tests` becomes `go_test_exclude`, or `go_test_exclude_glob` once a prefix is given, and license files are packaged from `_go_licenses`. Spec generation or a local layout test is not acceptance.
 
 ### Native RPM acceptance
 
-In the target RPM build environment, use the installed `go-rpm-macros >= 0.3` package after verifying its installed files, run `rpmbuild -ba` on the unmodified generated spec, and allow `%check` to run normally. Do not use `--nodeps`, `--nocheck`, locally source-loaded macros or a substitute rpmdb to bypass acceptance. At minimum, check on `x86_64` and `riscv64` that:
+In the target RPM build environment, use the installed `go-rpm-macros >= 0.4` package after verifying its installed files, run `rpmbuild -ba` on the unmodified generated spec, and allow `%check` to run normally. Do not use `--nodeps`, `--nocheck`, locally source-loaded macros or a substitute rpmdb to bypass acceptance. At minimum, check on `x86_64` and `riscv64` that:
 
 - OBS source service downloads and verifies every fixed Source with its `#!RemoteAsset`; the RPM build does not access the network.
 - The number and Name, Version, Release and Arch of the owning binary RPMs match expectations.

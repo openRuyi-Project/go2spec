@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"go/build"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -128,60 +126,47 @@ func TestAggregateSkipTests(t *testing.T) {
 	plan.Sources[0].RPMVersion, plan.Sources[0].FileName = "1.2.3", "module-0-v1.2.3.zip"
 	plan.Sources[0].Module.Version = "v1.2.3"
 	plan.Sources[0].SHA256 = strings.Repeat("0", 64)
-	plan.Sources[0].SourceURL = "https://proxy.example.test/v1.2.3.zip#/module-0-v1.2.3.zip"
+	plan.Sources[0].SourceURL = "https://proxy.example.test/example.test/sdk/@v/v1.2.3.zip#/module-0-v1.2.3.zip"
+	plan.Sources[0].LicenseFiles = []string{"LICENSE"}
 	if spec, err = renderAggregateSpec(plan); err != nil {
 		t.Fatal(err)
 	}
+	// go-rpm-macros compares exact entries and matches globs with shell case.
 	for _, line := range []string{
 		"Provides:       go(example.test/sdk) = 1.2.3\n",
-		`grep -v -x -E 'example\.test/sdk/lib|example\.test/sdk/cmd(/.*)?' || test $? -eq 1)` + "\n",
+		"%global go_test_exclude_glob example.test/sdk/lib example.test/sdk/cmd example.test/sdk/cmd/*\n",
 	} {
 		if !strings.Contains(string(spec), line) {
 			t.Errorf("missing %q in:\n%s", line, spec)
 		}
 	}
-
-	// Run the generated commands with a fake go that lists two packages.
-	_, check, _ := strings.Cut(string(spec), "packages=$(")
-	check, _, _ = strings.Cut("packages=$("+check, "\n%files")
-	check = strings.NewReplacer("%{__go}", "fakego", "%{go_test_flags_default}", "-v",
-		"%{go_import_path}", "example.test/sdk").Replace(check)
-	for _, tc := range []struct{ list, want string }{
-		{`printf '%s\n' example.test/sdk/lib example.test/sdk/cmder`, "test -v example.test/sdk/cmder\n"},
-		{`printf '%s\n' example.test/sdk/lib example.test/sdk/cmd/tool`, ""},
-		{"return 3", "failed"},
-	} {
-		script := "fakego() { if [ \"$1\" = list ]; then " + tc.list + "; else echo \"$@\"; fi; }\n" + check
-		out, err := exec.Command("sh", "-e", "-c", script).CombinedOutput()
-		if tc.want == "failed" {
-			if err == nil {
-				t.Errorf("go list failure was ignored: %s", out)
-			}
-		} else if err != nil || string(out) != tc.want {
-			t.Errorf("list %q: output %q, error %v; want %q", tc.list, out, err, tc.want)
-		}
+	// With exact paths and prefixes, everything goes to go_test_exclude_glob.
+	if strings.Contains(string(spec), "%global go_test_exclude ") {
+		t.Errorf("both exclusion macros written:\n%s", spec)
 	}
+	plan.Request.SkipTests = []string{"example.test/sdk/lib"}
+	if spec, err = renderAggregateSpec(plan); err != nil || !strings.Contains(string(spec), "%global go_test_exclude example.test/sdk/lib\n") ||
+		strings.Contains(string(spec), "go_test_exclude_glob") {
+		t.Fatalf("exact paths alone: %v\n%s", err, spec)
+	}
+	plan.Request.SkipTests = nil
+	if spec, err = renderAggregateSpec(plan); err != nil || strings.Contains(string(spec), "go_test_exclude") {
+		t.Fatalf("exclusions without -skip_tests: %v\n%s", err, spec)
+	}
+	// go vet stays enabled unless -skip_vet is given.
+	if strings.Contains(string(spec), "-vet=off") {
+		t.Fatalf("vet disabled without -skip_vet:\n%s", spec)
+	}
+	plan.Request.SkipVet = true
+	if spec, err = renderAggregateSpec(plan); err != nil ||
+		!strings.Contains(string(spec), "BuildSystem:    golangmodules\n# Upstream code does not pass the go vet checks that go test runs.\nBuildOption(check):  -vet=off\n\n") {
+		t.Fatalf("-skip_vet did not disable vet: %v\n%s", err, spec)
+	}
+}
 
-	// Run them with the real go. Dependencies used only by skipped packages are
-	// not installed, but a tested package must still fail without its own.
-	gopath := t.TempDir()
-	tested := filepath.Join(gopath, "src/example.test/sdk/cmder/cmder.go")
-	aggregateWriteFile(t, filepath.Join(gopath, "src/example.test/sdk/cmd/tool/main.go"),
-		[]byte("package main\nimport _ \"example.other/command\"\nfunc main(){}\n"))
-	for _, tc := range []struct {
-		body string
-		ok   bool
-	}{
-		{"package cmder\n", true},
-		{"package cmder\nimport _ \"example.other/missing\"\n", false},
-	} {
-		aggregateWriteFile(t, tested, []byte(tc.body))
-		cmd := exec.Command("sh", "-e", "-c", "fakego() { go \"$@\"; }\n"+check)
-		cmd.Dir = gopath
-		cmd.Env = append(os.Environ(), "GOPATH="+gopath, "GO111MODULE=off", "GOFLAGS=", "GOWORK=off", "GOPROXY=off")
-		if out, err := cmd.CombinedOutput(); (err == nil) != tc.ok {
-			t.Errorf("tested package %q: error %v, output:\n%s", tc.body, err, out)
-		}
+func TestSkipVetRequiresCombine(t *testing.T) {
+	if code := mainPack([]string{"-skip_vet", "example.test/sdk@v1.2.3"}, nil); code != 1 {
+		t.Fatalf("-skip_vet without -combine: exit %d", code)
 	}
 }
 

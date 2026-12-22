@@ -50,7 +50,7 @@ OBS service 在源码准备阶段下载，不需要把 ZIP 提交到仓库。不
 打包的语义不变。
 
 具体用法、输出和首版限制见 [pack 文档](docs/zh/pack.zh.md#多个-module-分别选版本-合成一个-rpm)。
-目标环境需要 `go-rpm-macros >= 0.3`，仍须人工审查与构建验证。旧 updater 会拒绝
+目标环境需要 `go-rpm-macros >= 0.4`，由它的宏完成源码准备、安装和测试；仍须人工审查与构建验证。旧 updater 会拒绝
 这种合并 spec，dry run 也不例外。
 
 ### 辅助筛选多 Module 打包候选

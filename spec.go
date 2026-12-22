@@ -101,8 +101,18 @@ func writeSpec(dir, gopkg, openRuyiSrc, openRuyiLib, openRuyiProgram, version st
 		repoURL = "TODO"
 	}
 
-	if providesPath == "" {
+	// BuildSystem golangmodules generates the Provides of a library package. Only
+	// a custom capability, or a path that the macro skips, is written out.
+	providesNote := ""
+	if providesPath == "" || providesPath == importPath {
 		providesPath = importPath
+		if pkgType == typeLibrary {
+			if u.autoProvides {
+				providesPath = ""
+			} else {
+				providesNote = "# No importable Go package is installed at this path, so the macro does not generate it.\n"
+			}
+		}
 	}
 
 	// Write the spec file content
@@ -182,7 +192,7 @@ func writeSpec(dir, gopkg, openRuyiSrc, openRuyiLib, openRuyiProgram, version st
 	// For different package types, write different sections
 	switch pkgType {
 	case typeLibrary:
-		writeRPMLibraryPackage(f, providesPath, openRuyiLib, longdescription, rpmRuntimeDeps, conflicts)
+		writeRPMLibraryPackage(f, providesPath, providesNote, openRuyiLib, longdescription, rpmRuntimeDeps, conflicts)
 	case typeProgram:
 		log.Printf("Nothing to do for program package.\n")
 		if len(conflicts) > 0 {
@@ -192,7 +202,7 @@ func writeSpec(dir, gopkg, openRuyiSrc, openRuyiLib, openRuyiProgram, version st
 	// TODO: what can this be used for? ExclusiveArch %%{go_arches}?
 	//	writeRPMProgramPackage(f, gopkg, openRuyiProgram, longdescription)
 	case typeLibraryProgram:
-		writeRPMLibraryPackage(f, providesPath, openRuyiLib, longdescription, rpmRuntimeDeps, conflicts)
+		writeRPMLibraryPackage(f, providesPath, providesNote, openRuyiLib, longdescription, rpmRuntimeDeps, conflicts)
 		writeRPMProgramSubpackage(f, gopkg, openRuyiProgram, openRuyiSrc, description)
 	case typeProgramLibrary:
 		//writeRPMProgramPackage(f, gopkg, openRuyiProgram, longdescription)
@@ -226,10 +236,12 @@ func writeRPMConflicts(f *os.File, conflicts []string) {
 }
 
 // For library package
-func writeRPMLibraryPackage(f *os.File, providesPath, openRuyiLib, longdesc string, deps, conflicts []string) {
+func writeRPMLibraryPackage(f *os.File, providesPath, providesNote, openRuyiLib, longdesc string, deps, conflicts []string) {
 	fmt.Fprintf(f, "\n")
-	fmt.Fprintf(f, "Provides:       go(%s) = %%{version}\n", providesPath)
-	fmt.Fprintf(f, "\n")
+	if providesPath != "" {
+		fmt.Fprintf(f, "%sProvides:       go(%s) = %%{version}\n", providesNote, providesPath)
+		fmt.Fprintf(f, "\n")
+	}
 	if len(conflicts) > 0 {
 		writeRPMConflicts(f, conflicts)
 		fmt.Fprintf(f, "\n")

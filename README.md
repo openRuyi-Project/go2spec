@@ -50,7 +50,8 @@ these archives during source preparation, so ZIPs are not committed to the packa
 Ordinary multiple-argument packing remains separate packages.
 
 See [combined packing, output and initial limits](docs/en/pack.en.md#select-separate-releases-for-multiple-modules-and-combine-them-into-one-rpm).
-Combined specs require `go-rpm-macros >= 0.3` and manual build review. The legacy
+Combined specs require `go-rpm-macros >= 0.4`, whose macros prepare, install and test the
+modules, and manual build review. The legacy
 updater refuses them, including in dry-run mode.
 
 ### Review candidates for a multi-Module package

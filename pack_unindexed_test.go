@@ -245,14 +245,14 @@ func TestPackForkWithoutCustomProvidesUsesGoModImportPath(t *testing.T) {
 	spec := string(data)
 	for _, want := range []string{
 		"%define go_import_path  " + original + "\n",
-		"Provides:       go(" + original + ") = %{version}\n",
+		"BuildSystem:    golangmodules\n",
 	} {
 		if !strings.Contains(spec, want) {
 			t.Errorf("missing %q in spec:\n%s", want, spec)
 		}
 	}
-	if strings.Contains(spec, "Provides:       go("+fork+")") {
-		t.Fatalf("unexpected custom Provides when -provides was omitted:\n%s", spec)
+	if strings.Contains(spec, "Provides:") {
+		t.Fatalf("Provides that the macro generates was written:\n%s", spec)
 	}
 }
 
