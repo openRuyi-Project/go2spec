@@ -34,6 +34,8 @@ type aggregateRequest struct {
 	SkipTests []string
 	// SkipVet disables the go vet checks that go test runs in %check.
 	SkipVet bool
+	// DepsFile, if set, receives the dependencies that the build generates.
+	DepsFile string
 }
 
 func (r aggregateRequest) skipsTests(importPath string) bool {
@@ -376,6 +378,11 @@ func prepareAggregate(ctx context.Context, req aggregateRequest, parent string) 
 			return "", fmt.Errorf("output %q already exists; refusing to replace it", final)
 		}
 		return "", fmt.Errorf("cannot publish output %q: %w", final, err)
+	}
+	if req.DepsFile != "" {
+		if err := writeDepsFile(req.DepsFile, req.Name, plan.BuildDeps, plan.RunDeps); err != nil {
+			return "", fmt.Errorf("write dependencies: %w", err)
+		}
 	}
 	return final, nil
 }

@@ -255,6 +255,11 @@ func readRepositorySpec(path, targetArch string) ([]repositoryDependency, []stri
 			continue
 		}
 
+		if strings.HasPrefix(fields[0], "%generate_buildrequires") && active != specConditionFalse {
+			errorsFound = append(errorsFound, fmt.Sprintf("line %d: the build generates further dependencies; write them to a file with pack -write_deps and check that file with --spec", lineNumber))
+			continue
+		}
+
 		match := repositorySpecDependency.FindStringSubmatch(directive)
 		if match == nil || active == specConditionFalse {
 			continue

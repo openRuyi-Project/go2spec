@@ -153,3 +153,35 @@ func TestWriteSpecProvides(t *testing.T) {
 		})
 	}
 }
+
+// BuildSystem golang installs only the program, so specs that also ship the
+// library must install it with the macro that records its imports.
+func TestWriteSpecInstallsLibrary(t *testing.T) {
+	const install = "\n\n%generate_buildrequires_go\n\n%install -a\n" +
+		"# The program is already installed; keep it out of the library source.\n" +
+		"rm -f %{_name}\n%buildsystem_golangmodules_install\n\n%files\n"
+	for name, tt := range map[string]struct {
+		pkgType packageType
+		want    bool
+	}{
+		"library":         {typeLibrary, false},
+		"program":         {typeProgram, false},
+		"library+program": {typeLibraryProgram, true},
+		"program+library": {typeProgramLibrary, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			u := &upstream{repoURL: "https://example.test/sdk", metadata: &specMetadata{}, autoProvides: true}
+			if err := writeSpec(dir, "example.test/sdk", "go-sdk", "go-sdk", "sdk", "1.0.0", tt.pkgType, u, "", nil, false); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "go-sdk.spec"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(string(data), install); got != tt.want || strings.Contains(string(data), "%install") != tt.want {
+				t.Errorf("library installed = %v, want %v:\n%s", got, tt.want, data)
+			}
+		})
+	}
+}

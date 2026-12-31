@@ -50,7 +50,7 @@ OBS service 在源码准备阶段下载，不需要把 ZIP 提交到仓库。不
 打包的语义不变。
 
 具体用法、输出和首版限制见 [pack 文档](docs/zh/pack.zh.md#多个-module-分别选版本-合成一个-rpm)。
-目标环境需要 `go-rpm-macros >= 0.4`，由它的宏完成源码准备、安装和测试；仍须人工审查与构建验证。旧 updater 会拒绝
+目标环境需要 `go-rpm-macros >= 0.5`：构建时由它的宏生成 `go(...)` 依赖，合并模式还由它完成源码准备、安装和测试；仍须人工审查与构建验证。旧 updater 会拒绝
 这种合并 spec，dry run 也不例外。
 
 ### 辅助筛选多 Module 打包候选
@@ -76,7 +76,7 @@ go2spec repo-query \
   --format text
 ```
 
-也可以通过 `--spec` 诊断生成 spec 中的 `go(...)` BuildRequires/Requires。metadata 校验、签名策略、结果状态和复现方式见[仓库查询文档](docs/zh/repo-query.zh.md)。
+生成的 spec 不再列出 `go(...)` 依赖。可以用 `pack -write_deps FILE` 把依赖写到单独的文件，再用 `--spec FILE` 检查。metadata 校验、签名策略、结果状态和复现方式见[仓库查询文档](docs/zh/repo-query.zh.md)。
 
 ### 不写入文件地检查现有 spec 更新
 

@@ -50,8 +50,9 @@ these archives during source preparation, so ZIPs are not committed to the packa
 Ordinary multiple-argument packing remains separate packages.
 
 See [combined packing, output and initial limits](docs/en/pack.en.md#select-separate-releases-for-multiple-modules-and-combine-them-into-one-rpm).
-Combined specs require `go-rpm-macros >= 0.4`, whose macros prepare, install and test the
-modules, and manual build review. The legacy
+Generated specs require `go-rpm-macros >= 0.5`, whose macros generate the `go(...)` dependencies
+during the build and, for combined specs, prepare, install and test the modules. Review the
+spec and the build result manually. The legacy
 updater refuses them, including in dry-run mode.
 
 ### Review candidates for a multi-Module package
@@ -77,7 +78,7 @@ go2spec repo-query \
   --format text
 ```
 
-Use `--spec` to diagnose the `go(...)` BuildRequires/Requires emitted by a generated spec. See [repository query documentation](docs/en/repo-query.en.md) for metadata checks, signature policy, result states, and reproducibility.
+Generated specs do not list their `go(...)` dependencies. Write them to a file with `pack -write_deps FILE` and check that file with `--spec FILE`. See [repository query documentation](docs/en/repo-query.en.md) for metadata checks, signature policy, result states, and reproducibility.
 
 ### Check existing spec updates without writing files
 

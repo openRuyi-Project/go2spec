@@ -390,6 +390,15 @@ func TestWriteSpecCustomProvidesPreservesImportIdentity(t *testing.T) {
 			if strings.Count(baseline, oldProvides) != 1 || strings.Count(got, newProvides) != 1 {
 				t.Fatal("expected exactly one default or custom library capability")
 			}
+			// Only the custom path is provided, so packages that need the original
+			// one do not have a choice between two providers.
+			const filters = "# Provide only the path below, not the import path that other packages may own.\n" +
+				"%global __provides_exclude ^go[(]github[.]com/bwmarrin/discordgo[/)]\n" +
+				"%global __requires_exclude ^go[(]github[.]com/bwmarrin/discordgo[/)]\n\n"
+			if strings.Contains(baseline, "_exclude ") || !strings.Contains(got, "\n\n"+filters+"Name:") {
+				t.Fatalf("original Provides are filtered without -provides or kept with it:\n%s", got)
+			}
+			got = strings.Replace(got, filters, "", 1)
 			if want := strings.Replace(baseline, oldProvides, newProvides, 1); got != want {
 				t.Fatalf("custom Provides changed other spec fields:\n%s", got)
 			}
@@ -399,15 +408,15 @@ func TestWriteSpecCustomProvidesPreservesImportIdentity(t *testing.T) {
 				"%define go_import_path  " + original + "\n",
 				"%{go_sys_gopath}/%{go_import_path}\n",
 				"Source0:        https://github.com/yeongaori/discordgo-fork/archive/v0.29.0.tar.gz#/%{_name}-%{version}.tar.gz\n",
-				"BuildRequires:  go(github.com/testonly/dep)\n",
-				"Requires:       go(github.com/runtime/dep)\n",
+				"BuildRequires:  go-rpm-macros >= " + minGoRPMMacros + "\n",
+				"\n\n%generate_buildrequires_go\n\n%",
 			} {
 				if !strings.Contains(got, field) {
 					t.Errorf("missing spec field %q", field)
 				}
 			}
-			if strings.Contains(got, oldProvides) || strings.Contains(got, "\nRequires:       go(github.com/testonly/dep)\n") {
-				t.Fatal("unexpected original Provides or test-only runtime requirement")
+			if strings.Contains(got, oldProvides) || strings.Contains(got, "Requires:  go(") || strings.Contains(got, "Requires:       go(") {
+				t.Fatal("unexpected original Provides or static dependency that go-rpm-macros generates")
 			}
 			if data, err := os.ReadFile(modPath); err != nil || string(data) != modContent {
 				t.Fatalf("source go.mod changed: %q, %v", data, err)
@@ -532,9 +541,7 @@ func TestPackForkGitSource(t *testing.T) {
 				"URL:            https://" + fork + "\n",
 				"Source0:        https://" + fork + "/archive/" + ref + ".tar.gz#/",
 				"%{go_sys_gopath}/%{go_import_path}\n",
-				"BuildRequires:  go(github.com/runtime/dep)\n",
-				"BuildRequires:  go(github.com/testonly/dep)\n",
-				"Requires:       go(github.com/runtime/dep)\n",
+				"\n\n%generate_buildrequires_go\n\n%files",
 				"%license LICENSE\n", "%doc README.md\n",
 			} {
 				if !strings.Contains(spec, want) {
@@ -542,8 +549,8 @@ func TestPackForkGitSource(t *testing.T) {
 				}
 			}
 			if strings.Contains(spec, "go("+original+")") || strings.Contains(spec, "go("+original+"/") ||
-				strings.Contains(spec, "\nRequires:       go(github.com/testonly/dep)") || strings.Contains(spec, "proxy.golang.org") {
-				t.Fatal("unexpected self-dependency, test-only runtime dependency or proxy source")
+				strings.Contains(spec, "Requires:  go(") || strings.Contains(spec, "Requires:       go(") || strings.Contains(spec, "proxy.golang.org") {
+				t.Fatal("unexpected self-dependency, static dependency or proxy source")
 			}
 			archives, err := filepath.Glob(rpmName + "_*.orig.tar.*")
 			if err != nil || len(archives) != 1 {

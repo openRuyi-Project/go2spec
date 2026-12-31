@@ -71,13 +71,14 @@ go2spec pack \
   -url https://github.com/Azure/azure-sdk-for-go \
   -package_name go-github-azure-azure-sdk-for-go \
   -package_version 20261130 \
+  -write_deps azure-sdk.deps \
   github.com/Azure/azure-sdk-for-go/sdk/azidentity@v1.8.1 \
   github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.17.0 \
   github.com/Azure/azure-sdk-for-go/sdk/internal@v1.10.0 \
   github.com/Azure/azure-sdk-for-go/sdk/azidentity/cache@v0.3.1
 ```
 
-The command generates `go-github-azure-azure-sdk-for-go/go-github-azure-azure-sdk-for-go.spec`.
+The command generates `go-github-azure-azure-sdk-for-go/go-github-azure-azure-sdk-for-go.spec`, and lists the dependencies in `azure-sdk.deps`.
 The start of the spec looks like this:
 
 ```spec
@@ -106,12 +107,13 @@ When reviewing the generated spec, check that:
   Each module's version is recorded in `go_submodules`, and the `go(...)` Provides use the module versions.
 - `SourceN` entries are numbered by sorted module path, independent of the order of command-line arguments.
 - Each `#!RemoteAsset` is on the line directly above its `SourceN`.
-- Dependencies used only by tests, such as `testify` and `go-redis/v9`, appear only in `BuildRequires`.
+- The spec contains `%generate_buildrequires_go` instead of a list of `go(...)` dependencies.
+  In `azure-sdk.deps`, dependencies used only by tests, such as `testify` and `go-redis/v9`, appear only as `BuildRequires`.
   This example has 17 Go `BuildRequires` and 10 `Requires`.
 
 ## Check dependencies
 
-Use `repo-query` to read the dependencies from the spec and look them up in the openRuyi repositories.
+Use `repo-query` to read the dependencies from `azure-sdk.deps` and look them up in the openRuyi repositories.
 It is recommended to verify the repository signature with the openRuyi OBS key and query both architectures:
 
 ```bash
@@ -121,7 +123,7 @@ for arch in x86_64 riscv64; do
     --repository https://repo.build.openruyi.cn/openruyi/$arch/ \
     --arch $arch \
     --gpg-keyring RPM-GPG-KEY-openruyi-obs.gpg --require-signature \
-    --spec go-github-azure-azure-sdk-for-go/go-github-azure-azure-sdk-for-go.spec \
+    --spec azure-sdk.deps \
     --format text
 done
 ```
@@ -142,7 +144,7 @@ The three kinds of missing dependencies are handled as follows:
 - **Packages that only provide the root path**: no new package is needed.
   Once these packages are rebuilt with `go-rpm-macros >= 0.3`, they automatically provide capabilities for their subpackages.
 - **Packages not in the repository**: they need to be packaged separately, for example `go-redis/v9`.
-  After packaging, run `repo-query` again on the new spec, until no dependencies are missing.
+  After packaging, run `repo-query` again, until no dependencies are missing.
 - **Dependencies used only by one chosen module**: consider not choosing that module.
   For example, without `azidentity/cache`, `microsoft-authentication-extensions-for-go` is no longer needed.
 

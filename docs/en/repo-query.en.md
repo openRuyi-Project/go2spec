@@ -45,12 +45,14 @@ go2spec repo-query \
 
 `--spec` reads the Go `BuildRequires` (packages needed at build time) and `Requires` (packages needed after installation) written in the spec, then queries them for the architecture you specify.
 
+Specs with `%generate_buildrequires_go` do not list these dependencies. Let `pack` write them to a file with `-write_deps go-example-sdk.deps`, and pass that file to `--spec`. If you pass such a spec itself, the command checks the dependencies it still lists, reports the rest as `unknown`, and exits with a non-zero status.
+
 ```bash
 go2spec repo-query \
   --distro openruyi \
   --repository https://repo.build.openruyi.cn/openruyi/x86_64/ \
   --arch x86_64 \
-  --spec go-example-sdk/go-example-sdk.spec \
+  --spec go-example-sdk.deps \
   --format text
 ```
 

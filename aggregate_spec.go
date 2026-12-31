@@ -90,10 +90,7 @@ func renderAggregateSpec(plan aggregatePlan) ([]byte, error) {
 	}
 	p("\n")
 	p("BuildRequires:  go >= %s\n", plan.GoVersion)
-	p("BuildRequires:  go-rpm-macros >= 0.4\n")
-	for _, dep := range plan.BuildDeps {
-		p("BuildRequires:  go(%s)\n", dep)
-	}
+	p("BuildRequires:  go-rpm-macros >= %s\n", minGoRPMMacros)
 	if len(plan.PackagelessRoots) != 0 {
 		p("\n# These module roots hold no Go package, so the macro does not generate them.\n")
 		for _, source := range plan.Sources {
@@ -101,20 +98,15 @@ func renderAggregateSpec(plan aggregatePlan) ([]byte, error) {
 				p("Provides:       go(%s) = %s\n", source.Module.Path, source.RPMVersion)
 			}
 		}
-		if len(plan.RunDeps) != 0 {
-			p("\n")
-		}
-	}
-	for _, dep := range plan.RunDeps {
-		p("Requires:       go(%s)\n", dep)
 	}
 	p("\n%%description\nGo library sources for the following independently versioned modules:\n")
 	for _, source := range plan.Sources {
 		p("- %s %s\n", source.Module.Path, source.Module.Version)
 	}
-	// go-rpm-macros 0.4 assembles the module ZIPs below %{go_import_path} in
-	// %prep, installs them, generates Provides and runs the tests.
-	p("\n%%files\n%%license _go_licenses/*\n%%{go_sys_gopath}/%%{go_import_path}\n")
+	// go-rpm-macros assembles the module ZIPs below %{go_import_path} in %prep,
+	// installs them, generates Provides and dependencies, and runs the tests.
+	p("\n%s", generateBuildRequiresSection)
+	p("%%files\n%%license _go_licenses/*\n%%{go_sys_gopath}/%%{go_import_path}\n")
 	p("\n%%changelog\n%%autochangelog\n")
 	return b.Bytes(), nil
 }

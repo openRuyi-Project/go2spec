@@ -318,13 +318,13 @@ func TestAggregatePrepareRealGoFileProxy(t *testing.T) {
 		"%global go2spec_combine 1",
 		"example.test/sdk/a 1.2.3", "example.test/sdk/b 0.2.0",
 		"#!RemoteAsset:  sha256:", "Source0:        https://proxy.golang.org/", "Source1:        https://proxy.golang.org/",
-		"BuildSystem:    golangmodules", "go-rpm-macros >= 0.4", "%license _go_licenses/*",
+		"BuildSystem:    golangmodules", "go-rpm-macros >= " + minGoRPMMacros, "\n%generate_buildrequires_go\n\n%files\n", "%license _go_licenses/*",
 	} {
 		if !strings.Contains(spec, want) {
 			t.Errorf("missing %q", want)
 		}
 	}
-	// The golangmodules macros of go-rpm-macros 0.4 do these steps.
+	// The golangmodules macros of go-rpm-macros do these steps.
 	for _, section := range []string{"%prep", "%build", "%install", "%check"} {
 		if strings.Contains(spec, "\n"+section+"\n") {
 			t.Errorf("generated %s, which go-rpm-macros provides", section)

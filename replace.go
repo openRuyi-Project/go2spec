@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,7 +32,17 @@ func moduleGraphEnv() []string {
 	return append(passthroughEnv(), "GOWORK=off")
 }
 
+// architectureEnv is moduleGraphEnv for a build on linux/arch, with the same
+// settings as go-rpm-macros.
+func architectureEnv(arch string) []string {
+	return append(moduleGraphEnv(), "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=1")
+}
+
 type moduleReplacements struct {
+	// applied holds the replacement paths that imports were mapped to.
+	applied map[string]bool
+	// owners holds the module path of every import outside the root module.
+	owners           map[string]string
 	replacements     map[string]string // supported replacement target module paths
 	unsupported      map[string]error  // why a replacement cannot be represented
 	replacementPaths []string          // paths that may affect packages with unknown ownership
@@ -144,12 +155,17 @@ func (g *moduleReplacements) applyToDependencies(deps map[string]bool, packageOw
 		g = &moduleReplacements{}
 	}
 	mapped := make(map[string]bool, len(deps))
+	if g.owners == nil {
+		g.owners = make(map[string]string)
+	}
 	for dep := range deps {
+		imported := dep
 		dep = moduleSelectionCanonicalImportPath(dep)
 		owner := packageOwners[dep]
 		if owner == root {
 			continue
 		}
+		g.owners[imported] = owner
 		if owner != "" {
 			if err := g.unsupported[owner]; err != nil {
 				return fmt.Errorf("imported package %q: %w", dep, err)
@@ -157,6 +173,10 @@ func (g *moduleReplacements) applyToDependencies(deps map[string]bool, packageOw
 			if repl, ok := g.replacements[owner]; ok {
 				mapped[repl] = true
 				exactModules[repl] = true
+				if g.applied == nil {
+					g.applied = make(map[string]bool)
+				}
+				g.applied[repl] = true
 				continue
 			}
 			if g.hasReplacedAncestor(owner) {
@@ -193,12 +213,44 @@ func (g *moduleReplacements) applyToDependencies(deps map[string]bool, packageOw
 	return nil
 }
 
+// originalImports returns regular expressions for the end of "go(" capabilities
+// that go-rpm-macros generates from imports of modules replaced by another
+// module. An expression covers the whole module unless other modules, root
+// included, have paths below it; then it covers only the imported packages.
+func (g *moduleReplacements) originalImports(root string) []string {
+	if g == nil {
+		return nil
+	}
+	set := make(map[string]bool)
+	for dep, owner := range g.owners {
+		if repl, ok := g.replacements[owner]; !ok || repl == owner {
+			continue
+		}
+		shared := importWithin(root, owner)
+		for other, otherOwner := range g.owners {
+			shared = shared || otherOwner != owner && importWithin(other, owner)
+		}
+		if shared {
+			set[capabilityRegexp(dep)+"[)]"] = true
+		} else {
+			set[capabilityRegexp(owner)+"[/)]"] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(set))
+}
+
+// capabilityRegexp quotes an import path with bracket expressions, because RPM
+// macros consume backslashes.
+func capabilityRegexp(importPath string) string {
+	return strings.NewReplacer(".", "[.]", "+", "[+]").Replace(importPath)
+}
+
 // resolveRootPrefixOwners asks the Go command which module provides each
-// import whose path starts with the root module path. It is only needed when
-// go.mod has no replace directives (otherwise the -deps listing already holds
-// the owners), and it keeps ordinary projects, with no such imports, from
+// import whose path starts with the root module path on arch. It is only needed
+// when go.mod has no replace directives (otherwise the -deps listing already
+// holds the owners), and it keeps ordinary projects, with no such imports, from
 // running any extra command.
-func resolveRootPrefixOwners(repoDir, root string, deps ...map[string]bool) (map[string]string, error) {
+func resolveRootPrefixOwners(repoDir, root, arch string, deps ...map[string]bool) (map[string]string, error) {
 	seen := make(map[string]bool)
 	var candidates []string
 	for _, set := range deps {
@@ -217,7 +269,7 @@ func resolveRootPrefixOwners(repoDir, root string, deps ...map[string]bool) (map
 	slices.Sort(candidates)
 	cmd := exec.Command("go", append([]string{"list", "-e", "-json", "--"}, candidates...)...)
 	cmd.Dir = repoDir
-	cmd.Env = moduleGraphEnv()
+	cmd.Env = architectureEnv(arch)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {

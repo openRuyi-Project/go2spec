@@ -103,8 +103,9 @@ and always have a handwritten `Provides`.
 
 `-provides` accepts a Go import path without `go(...)` or a version, and writes
 `Provides: go(...) = %{version}` for it. Source module declarations, Go imports,
-`go_import_path`, installation paths and RPM names keep their existing behavior, and
-the macro still generates the original paths.
+`go_import_path`, installation paths and RPM names keep their existing behavior. The spec
+drops the generated Provides of the original paths with `__provides_exclude`, so that a fork and
+the original package do not both satisfy the same `go(...)`.
 
 For example, assign a custom RPM capability to the public DiscordGo project:
 
@@ -141,12 +142,56 @@ Use `-conflicts` to explicitly declare one or more conflicting RPM package names
 entry with a comment placeholder for the maintainer to explain why the packages
 cannot coexist.
 
+## Generated dependencies
+
+A generated spec does not list the `go(...)` dependencies. It contains one line,
+`%generate_buildrequires_go`, and go-rpm-macros 0.5 or later generates the `BuildRequires` and
+`Requires` from the imports during the build. The Open Build Service recognizes the line by the
+beginning of its name, so do not hide it in another macro.
+
+`Requires` come from the `.goipath` files that go-rpm-macros writes when it installs the library.
+`library+program` and `program+library` specs therefore install the source with
+`%buildsystem_golangmodules_install` in `%install -a`. If you replace that section, keep the macro:
+a plain `cp` loses the `Requires`. Building a program that is not in the top directory of the source
+still needs a manual `%build`.
+
+Use `-write_deps` to check before the build whether the target repository has these packages:
+
+```bash
+go2spec pack -write_deps mem.deps aead.dev/mem@v0.2.0
+go2spec repo-query --distro openruyi --arch x86_64 \
+  --repository https://repo.build.openruyi.cn/openruyi/x86_64/ --spec mem.deps
+```
+
+The file lists the dependencies of x86_64 and riscv64 together, because go-rpm-macros generates
+the union for both, so one file works for either `--arch`.
+
+The file must not exist yet. It is only an input for `repo-query`; do not commit it or copy its
+lines into the spec. The option needs exactly one package or `-combine`, and does not work with
+`-list`.
+
+The build scans all packages of the source, including other Modules in subdirectories with their
+own `go.mod`. `pack` warns about such directories, because the file does not list their
+dependencies. If openRuyi does not need them, exclude them from the tests and from the package,
+which also removes their dependencies. For `remote` in `github.com/spf13/viper`:
+
+```spec
+%global go_test_exclude_glob github.com/spf13/viper/remote github.com/spf13/viper/remote/*
+...
+%files
+%{go_sys_gopath}/%{go_import_path}
+%exclude %{go_sys_gopath}/%{go_import_path}/remote
+```
+
 ## Go Module Replacements
 
 When the upstream `go.mod` contains active remote `replace` directives, `pack`
 maps imports from the replaced module (including subpackages) to the
 replacement module's `go(...)` capability in `BuildRequires:` and, where
-applicable, `Requires:`.
+applicable, `Requires:`. These lines are still written to the spec, because
+go-rpm-macros cannot see the replacement in the imports. It still generates the original
+paths, so the spec filters them: the `%generate_buildrequires` section for `BuildRequires`, and
+`__requires_exclude` for `Requires`.
 
 Supported scope:
 
@@ -203,7 +248,7 @@ go2spec pack \
 | `-package_name <name>` | Explicit RPM package name; required in combine mode. |
 | `-package_version <version>` | Explicit RPM `Version`, without Epoch/Release, kept separate from the Module versions. |
 | `-license <expression>` | Optional license expression reviewed by the maintainer and covering **all** selected sources; actual license files are still required. |
-| `-skip_tests <import-path>` | Optional and repeatable: leave this package, or every package below a prefix ending in `/...`, out of `%check`. Dependencies that only its tests, commands or examples need are not added to `BuildRequires`. Runtime `Requires` of delivered libraries are never dropped. |
+| `-skip_tests <import-path>` | Optional and repeatable: leave this package, or every package below a prefix ending in `/...`, out of `%check`. Dependencies that only its tests, commands or examples need are not added to the generated `BuildRequires`. Runtime `Requires` of delivered libraries are never dropped. |
 | `-skip_vet` | Optional: run `%check` without the `go vet` checks that `go test` runs by default, by writing `BuildOption(check): -vet=off`. Use it only when upstream code fails `go vet`; tests still run. |
 
 Before deciding which `module@version` inputs to use, maintainers can analyze a project pinned to a specific version:
@@ -234,11 +279,11 @@ The spec is published only after every input Source is verified. Existing output
 - `replace` and `exclude` directives are ignored, as Go itself does for every module other than the main one: the combined RPM ships library source, and its users resolve the original modules. A warning is printed for `exclude`, for a `replace` with another module or version, and for a local directory that is not the replaced module itself, because upstream tests against that variant; `%check` must pass with the original module. A `replace` that points at a directory absent from the module source (a tripwire such as `./FORBIDDEN_DEPENDENCY`) is still an error when a selected package imports the replaced module. This differs from single-module `pack`, which maps remote replacements to the replacement's capability.
 - Nested `go.mod` files without an explicit mapping, parent/child Source ownership conflicts, source-provided `.goipath` markers, and enabled Cgo files that name a library through `pkg-config` or linker flags are rejected; Cgo files without one only need the C toolchain and are accepted; these cases require manual packaging.
 - Only conservative ordinary-file ZIPs are accepted. Symlinks, special permissions, path traversal, mismatched local/central headers, and extra fields that could make Go and system `unzip` interpret paths or file types differently are rejected.
-- The target build environment requires `go-rpm-macros >= 0.4`. The spec has no `%prep`, `%build`, `%install` or `%check`: the `golangmodules` BuildSystem of go-rpm-macros places each module ZIP at its import path, installs the tree, generates the Provides and runs the tests. `-skip_tests` becomes `go_test_exclude`, or `go_test_exclude_glob` once a prefix is given, and license files are packaged from `_go_licenses`. Spec generation or a local layout test is not acceptance.
+- The target build environment requires `go-rpm-macros >= 0.5`. The spec has no `%prep`, `%build`, `%install` or `%check`: the `golangmodules` BuildSystem of go-rpm-macros places each module ZIP at its import path, installs the tree, generates the Provides and dependencies, and runs the tests. `-skip_tests` becomes `go_test_exclude`, or `go_test_exclude_glob` once a prefix is given, and license files are packaged from `_go_licenses`. Spec generation or a local layout test is not acceptance.
 
 ### Native RPM acceptance
 
-In the target RPM build environment, use the installed `go-rpm-macros >= 0.4` package after verifying its installed files, run `rpmbuild -ba` on the unmodified generated spec, and allow `%check` to run normally. Do not use `--nodeps`, `--nocheck`, locally source-loaded macros or a substitute rpmdb to bypass acceptance. At minimum, check on `x86_64` and `riscv64` that:
+In the target RPM build environment, use the installed `go-rpm-macros >= 0.5` package after verifying its installed files, run `rpmbuild -ba` on the unmodified generated spec, and allow `%check` to run normally. Do not use `--nodeps`, `--nocheck`, locally source-loaded macros or a substitute rpmdb to bypass acceptance. At minimum, check on `x86_64` and `riscv64` that:
 
 - OBS source service downloads and verifies every fixed Source with its `#!RemoteAsset`; the RPM build does not access the network.
 - The number and Name, Version, Release and Arch of the owning binary RPMs match expectations.

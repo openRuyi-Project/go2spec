@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -54,8 +55,11 @@ type upstream struct {
 	packageName  string          // package name from pkgsite or the downloaded source
 	autoProvides bool            // whether go-rpm-macros generates go(importPath) from the source
 	vendorDirs   []string        // all vendor sub directories, relative to the repo directory
+	nestedDirs   []string        // directories with a go.mod of another module, relative to the repo directory
 	repoDeps     []string        // all non-stdlib imports needed for build or tests
 	repoRunDeps  []string        // non-stdlib imports needed by normal builds, excluding test-only imports
+	replacedDeps map[string]bool // replacement paths among them, which go-rpm-macros cannot derive from imports
+	replacedRegs []string        // patterns of the generated capabilities that replacedDeps stand for
 	repoTestDeps []string        // non-stdlib imports needed only by tests
 	exactModules map[string]bool // resolved module capability paths preserved verbatim in RPM deps
 	hasGodeps    bool            // whether the Godeps/_workspace directory exists
@@ -81,6 +85,7 @@ type packOptions struct {
 	providesPath       string
 	conflicts          []string
 	repoURL            string
+	depsFile           string
 }
 
 func passthroughEnv() []string {
@@ -703,11 +708,60 @@ func (u *upstream) findDependencies(gopath, repo string) error {
 		return err
 	}
 
-	args := []string{"list", "-e", "-json"}
-	env := moduleGraphEnv()
+	runtimeDeps := make(map[string]bool)
+	testDeps := make(map[string]bool)
+	exactModules := make(map[string]bool)
+	// A noarch package serves all architectures, so go-rpm-macros uses the union
+	// of their dependencies. The host may be neither of them.
+	for _, arch := range dependencyArchitectures {
+		runtime, tests, packageOwners, err := u.listImports(repoDir, pattern, arch, replaces != nil)
+		if err != nil {
+			return err
+		}
+		if replaces == nil {
+			// No -deps listing is available; look up the owners of imports that
+			// share the root module's path prefix.
+			packageOwners, err = resolveRootPrefixOwners(repoDir, importPath, arch, runtime, tests)
+			if err != nil {
+				return err
+			}
+		}
+		if err := replaces.applyToDependencies(runtime, packageOwners, importPath, exactModules); err != nil {
+			return err
+		}
+		if err := replaces.applyToDependencies(tests, packageOwners, importPath, exactModules); err != nil {
+			return err
+		}
+		maps.Copy(runtimeDeps, runtime)
+		maps.Copy(testDeps, tests)
+	}
 	if replaces != nil {
+		u.replacedDeps = replaces.applied
+		u.replacedRegs = replaces.originalImports(importPath)
+	}
+	// Plain projects without replace or nested modules keep exactModules unset.
+	if replaces != nil || len(exactModules) > 0 {
+		u.exactModules = exactModules
+	}
+
+	u.setRepoDependencies(runtimeDeps, testDeps)
+
+	return nil
+}
+
+// dependencyArchitectures are the architectures that go-rpm-macros resolves
+// dependencies for.
+var dependencyArchitectures = []string{"amd64", "riscv64"}
+
+// listImports returns the packages outside the standard library that the
+// packages in repoDir and their tests import on arch. With withOwners, it also
+// returns the module path of every package in the dependency graph.
+func (u *upstream) listImports(repoDir, pattern, arch string, withOwners bool) (runtime, tests map[string]bool, packageOwners map[string]string, err error) {
+	args := []string{"list", "-e", "-json"}
+	if withOwners {
 		args = []string{"list", "-e", "-deps", "-test", "-json"}
 	}
+	env := architectureEnv(arch)
 	// Imports are never filtered by the root import path prefix here: a nested
 	// module released on its own shares that prefix. Ownership decides below.
 	const dependencyRoot = ""
@@ -727,13 +781,13 @@ func (u *upstream) findDependencies(gopath, repo string) error {
 		cmd.Stderr = os.Stderr
 		out, err = cmd.Output()
 		if err != nil {
-			return fmt.Errorf("go list dependencies: %q: %w", cmd.Args, err)
+			return nil, nil, nil, fmt.Errorf("go list dependencies: %q: %w", cmd.Args, err)
 		}
 	}
 
-	runtimeDeps := make(map[string]bool)
-	testDeps := make(map[string]bool)
-	packageOwners := make(map[string]string)
+	runtime = make(map[string]bool)
+	tests = make(map[string]bool)
+	packageOwners = make(map[string]string)
 	dec := json.NewDecoder(bytes.NewReader(out))
 	for {
 		var pkg goListPackage
@@ -742,9 +796,9 @@ func (u *upstream) findDependencies(gopath, repo string) error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("decode go list dependency output: %w", err)
+			return nil, nil, nil, fmt.Errorf("decode go list dependency output: %w", err)
 		}
-		if replaces != nil {
+		if withOwners {
 			if pkg.Module != nil && pkg.ImportPath != "" {
 				packageOwners[moduleSelectionCanonicalImportPath(pkg.ImportPath)] = pkg.Module.Path
 			}
@@ -755,59 +809,35 @@ func (u *upstream) findDependencies(gopath, repo string) error {
 			}
 		}
 		if pkg.Error != nil && pkg.Error.Err != "" {
-			log.Printf("WARNING: go list reported package load error for %q: %s\n", pkg.ImportPath, pkg.Error.Err)
+			log.Printf("WARNING: go list reported package load error for %q on %s: %s\n", pkg.ImportPath, arch, pkg.Error.Err)
 		}
-		if u.importPath != "" && pkg.ImportPath == u.importPath {
+		if u.importPath != "" && pkg.ImportPath == u.importPath && pkg.Name != "" {
 			u.packageName = pkg.Name
 		}
-		addGoDependencies(runtimeDeps, dependencyRoot, pkg.Imports)
-		addGoDependencies(testDeps, dependencyRoot, pkg.TestImports)
-		addGoDependencies(testDeps, dependencyRoot, pkg.XTestImports)
+		addGoDependencies(runtime, dependencyRoot, pkg.Imports)
+		addGoDependencies(tests, dependencyRoot, pkg.TestImports)
+		addGoDependencies(tests, dependencyRoot, pkg.XTestImports)
 	}
 
-	if len(runtimeDeps) == 0 && len(testDeps) == 0 {
-		return nil
+	if len(runtime) == 0 && len(tests) == 0 {
+		return runtime, tests, packageOwners, nil
 	}
 
 	// Remove all packages which are in the standard lib.
 	cmd = exec.Command("go", "list", "std")
 	cmd.Stderr = os.Stderr
-	cmd.Env = passthroughEnv()
+	cmd.Env = env
 
 	out, err = cmd.Output()
 	if err != nil {
-		return fmt.Errorf("go list std: (args: %v): %w", cmd.Args, err)
+		return nil, nil, nil, fmt.Errorf("go list std: (args: %v): %w", cmd.Args, err)
 	}
 
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		delete(runtimeDeps, line)
-		delete(testDeps, line)
+		delete(runtime, line)
+		delete(tests, line)
 	}
-
-	if replaces == nil {
-		// No -deps listing is available; look up the owners of imports that
-		// share the root module's path prefix.
-		owners, err := resolveRootPrefixOwners(repoDir, importPath, runtimeDeps, testDeps)
-		if err != nil {
-			return err
-		}
-		packageOwners = owners
-	}
-	exactModules := make(map[string]bool)
-	if err := replaces.applyToDependencies(runtimeDeps, packageOwners, importPath, exactModules); err != nil {
-		return err
-	}
-	if err := replaces.applyToDependencies(testDeps, packageOwners, importPath, exactModules); err != nil {
-		return err
-	}
-	// Plain projects without replace or nested modules keep exactModules unset.
-	if replaces != nil || len(exactModules) > 0 {
-		u.exactModules = exactModules
-	}
-
-	u.setRepoDependencies(runtimeDeps, testDeps)
-
-	return nil
+	return runtime, tests, packageOwners, nil
 }
 
 // gitFallbackRepoPath derives the repository path to clone for requestedPath
@@ -936,6 +966,11 @@ func makeUpstreamSourceTarball(requestedPath, revision string, forcePrerelease b
 				return nil, fmt.Errorf("remove all: %w", err)
 			}
 		}
+	}
+
+	u.nestedDirs, err = findNestedModules(repoDir, requestedPath)
+	if err != nil {
+		return nil, fmt.Errorf("find nested modules: %w", err)
 	}
 
 	if _, err := os.Stat(filepath.Join(repoDir, "Godeps", "_workspace")); !os.IsNotExist(err) {
@@ -1246,6 +1281,9 @@ func mainPack(args []string, usage func()) int {
 	var combineSkipVet bool
 	flagSet.BoolVar(&combineSkipVet, "skip_vet", false, "Run %check of -combine without the go vet checks of go test, for upstream code that go vet rejects")
 
+	var depsFile string
+	flagSet.StringVar(&depsFile, "write_deps", "", "Also write the go(...) dependencies, which the build generates, to this new file for repo-query --spec")
+
 	// Actual pack starts here
 
 	// Parse flags
@@ -1256,6 +1294,16 @@ func mainPack(args []string, usage func()) int {
 
 	visited := make(map[string]bool)
 	flagSet.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	if visited["write_deps"] {
+		if listFile != "" || !visited["combine"] && flagSet.NArg() != 1 {
+			log.Print("-write_deps requires exactly one package argument or -combine and cannot be used with -list")
+			return 1
+		}
+		if err := checkNewDepsFile(depsFile); err != nil {
+			log.Print(err)
+			return 1
+		}
+	}
 	if visited["combine"] {
 		for _, name := range []string{"git_revision", "force_prerelease", "list", "program_package_name", "allow_unknown_hoster", "provides", "repo_url", "conflicts"} {
 			if visited[name] {
@@ -1286,6 +1334,7 @@ func mainPack(args []string, usage func()) int {
 		}
 		req.SkipTests = combineSkipTests
 		req.SkipVet = combineSkipVet
+		req.DepsFile = depsFile
 		dir, err := os.Getwd()
 		if err != nil {
 			log.Print(err)
@@ -1387,6 +1436,7 @@ func mainPack(args []string, usage func()) int {
 		providesPath:       providesPath,
 		repoURL:            repoURL,
 		conflicts:          conflicts,
+		depsFile:           depsFile,
 	}
 
 	// Now we verify that all packages are valid
@@ -1716,6 +1766,18 @@ func packPackage(gopkg, gitRevision string, opts packOptions, prepared *upstream
 		pkgType, u, opts.providesPath, opts.conflicts, opts.repoURL != ""); err != nil {
 		_ = os.Remove(orig)
 		return fmt.Errorf("create spec file: %w", err)
+	}
+	if len(u.nestedDirs) > 0 {
+		log.Printf("WARNING: The source contains other Go modules in %s. The build also generates dependencies for their packages, which -write_deps does not list. If they are not needed, exclude them with go_test_exclude_glob and %%exclude in %%files.", strings.Join(u.nestedDirs, ", "))
+	}
+	if opts.depsFile != "" {
+		runDeps := u.repoRunDeps
+		if pkgType == typeProgram {
+			runDeps = nil // programs contain their dependencies
+		}
+		if err := writeDepsFile(opts.depsFile, openRuyiSrc, u.repoDeps, runDeps); err != nil {
+			return fmt.Errorf("write dependencies: %w", err)
+		}
 	}
 
 	log.Println("Done!")

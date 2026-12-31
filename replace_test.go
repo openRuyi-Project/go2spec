@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -153,6 +154,25 @@ func TestFindDependenciesModuleReplacements(t *testing.T) {
 	}
 	if !slices.Equal(gotRun, wantRun) {
 		t.Fatalf("Requires = %v, want %v", gotRun, wantRun)
+	}
+
+	// Capabilities of the original paths are dropped, but not those of other
+	// modules with the same prefix or of a replacement that keeps its path.
+	filter := regexp.MustCompile(capabilityFilter(u.replacedRegs))
+	for capability, want := range map[string]bool{
+		"go(github.com/bwmarrin/discordgo/nested/fromparent)": true,
+		"go(github.com/indirect/imported)":                    true,
+		"go(github.com/indirect/imported/sub)":                true,
+		"go(github.com/testonly/replaced/helper)":             true,
+		"go(github.com/bwmarrin/discordgo/nested/sub)":        false,
+		"go(github.com/bwmarrin/discordgo-extra/sub)":         false,
+		"go(github.com/direct/unreplaced/pkg)":                false,
+		"go(github.com/inactive/ver)":                         false,
+		"go(github.com/pinned/sdk/core)":                      false,
+	} {
+		if got := filter.MatchString(capability); got != want {
+			t.Errorf("filter %q drops %s = %v, want %v", filter, capability, got, want)
+		}
 	}
 }
 
@@ -421,5 +441,17 @@ func TestPackConsumerWithModuleReplaceEndToEnd(t *testing.T) {
 	}
 	if strings.Contains(spec, "go("+orig+")") || strings.Contains(spec, "go("+orig+"/") {
 		t.Fatalf("spec unexpectedly references original replaced module %s:\n%s", orig, spec)
+	}
+	const filter = "^go[(]github[.]com/bwmarrin/discordgo[/)]"
+	for _, want := range []string{
+		"\n%global __requires_exclude " + filter + "\n",
+		"\n\n%generate_buildrequires\nset -o pipefail\n%{go_generate_buildrequires} | sed -E '\\@" + filter + "@d'\n\n%files\n",
+	} {
+		if strings.Count(spec, want) != 1 {
+			t.Errorf("spec lacks %q:\n%s", want, spec)
+		}
+	}
+	if strings.Contains(spec, "%generate_buildrequires_go") || strings.Contains(spec, "__provides_exclude") {
+		t.Errorf("unexpected unfiltered section or Provides filter:\n%s", spec)
 	}
 }

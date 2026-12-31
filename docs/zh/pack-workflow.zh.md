@@ -71,13 +71,14 @@ go2spec pack \
   -url https://github.com/Azure/azure-sdk-for-go \
   -package_name go-github-azure-azure-sdk-for-go \
   -package_version 20261130 \
+  -write_deps azure-sdk.deps \
   github.com/Azure/azure-sdk-for-go/sdk/azidentity@v1.8.1 \
   github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.17.0 \
   github.com/Azure/azure-sdk-for-go/sdk/internal@v1.10.0 \
   github.com/Azure/azure-sdk-for-go/sdk/azidentity/cache@v0.3.1
 ```
 
-命令会生成 `go-github-azure-azure-sdk-for-go/go-github-azure-azure-sdk-for-go.spec`。
+命令会生成 `go-github-azure-azure-sdk-for-go/go-github-azure-azure-sdk-for-go.spec`，并把依赖列在 `azure-sdk.deps` 中。
 spec 开头部分如下：
 
 ```spec
@@ -106,12 +107,13 @@ Source0:        https://proxy.golang.org/github.com/!azure/azure-sdk-for-go/sdk/
   各 module 的版本记录在 `go_submodules` 中，`go(...)` Provides 使用的是 module 的版本。
 - `SourceN` 按 module path 排序编号，与命令行参数的顺序无关。
 - 每个 `#!RemoteAsset` 位于对应 `SourceN` 的上一行。
-- 只被测试使用的依赖，如 `testify`、`go-redis/v9`，只出现在 `BuildRequires` 中。
+- spec 中是一行 `%generate_buildrequires_go`，不再列出 `go(...)` 依赖。
+  在 `azure-sdk.deps` 中，只被测试使用的依赖，如 `testify`、`go-redis/v9`，只出现在 `BuildRequires` 中。
   本例共有 17 条 Go `BuildRequires` 和 10 条 `Requires`。
 
 ## 检查依赖
 
-使用 `repo-query` 读取 spec 中的依赖，并在 openRuyi 仓库中查询。
+使用 `repo-query` 读取 `azure-sdk.deps` 中的依赖，并在 openRuyi 仓库中查询。
 建议使用 openRuyi 的 OBS 公钥校验仓库签名，并分别查询两个架构：
 
 ```bash
@@ -121,7 +123,7 @@ for arch in x86_64 riscv64; do
     --repository https://repo.build.openruyi.cn/openruyi/$arch/ \
     --arch $arch \
     --gpg-keyring RPM-GPG-KEY-openruyi-obs.gpg --require-signature \
-    --spec go-github-azure-azure-sdk-for-go/go-github-azure-azure-sdk-for-go.spec \
+    --spec azure-sdk.deps \
     --format text
 done
 ```
@@ -142,7 +144,7 @@ done
 - **只提供根路径的软件包**：不需要新建软件包。
   这些软件包使用 `go-rpm-macros >= 0.3` 重新构建后，会自动提供子 package 的 capability。
 - **仓库中没有的软件包**：需要单独打包，例如 `go-redis/v9`。
-  打包完成后，应当对新的 spec 再次运行 `repo-query`，直到没有缺失的依赖。
+  打包完成后，应当再次运行 `repo-query`，直到没有缺失的依赖。
 - **只被某个选入的 module 使用的依赖**：可以考虑不选入该 module。
   例如不选入 `azidentity/cache`，就不再需要 `microsoft-authentication-extensions-for-go`。
 

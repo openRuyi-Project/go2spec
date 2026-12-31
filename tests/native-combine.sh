@@ -19,7 +19,7 @@ work=$(realpath -m -- "$2")
 package=go-go2spec-combine-fixture
 import_root=example.test/go2spec/fixture
 spec="$fixture/$package/$package.spec"
-[[ -f "$spec" && -f "$fixture/expected-provides.txt" && -f "$fixture/expected-tests.txt" ]] || fail 'incomplete fixture; generate it with TestAggregateNativeFixture first'
+[[ -f "$spec" && -f "$fixture/expected-provides.txt" && -f "$fixture/expected-requires.txt" && -f "$fixture/expected-tests.txt" ]] || fail 'incomplete fixture; generate it with TestAggregateNativeFixture first'
 [[ ! -e "$work" && ! -L "$work" ]] || fail 'build directory already exists; refusing to replace it'
 [[ "$work" =~ ^/[A-Za-z0-9_./-]+$ ]] || fail 'build directory must have a simple absolute path suitable for RPM macros'
 
@@ -34,10 +34,10 @@ macro_version=$(rpm -q --qf '%{VERSION}' go-rpm-macros) || blocked 'cannot ident
 [[ "$macro_version" =~ ^[A-Za-z0-9._+~^]+$ ]] || blocked 'unsupported RPM version text'
 # Only the checked literal version is inserted into this constant Lua expression;
 # no spec text, RPM macros from a source tree, or arbitrary Lua is evaluated.
-comparison=$(rpm --eval "%{lua:print(rpm.vercmp('$macro_version', '0.4'))}") || blocked 'native RPM version comparison failed'
+comparison=$(rpm --eval "%{lua:print(rpm.vercmp('$macro_version', '0.5'))}") || blocked 'native RPM version comparison failed'
 case "$comparison" in
     0|1) ;;
-    -1) blocked 'installed macros do not satisfy go-rpm-macros >= 0.4' ;;
+    -1) blocked 'installed macros do not satisfy go-rpm-macros >= 0.5' ;;
     *) blocked 'cannot compare the installed macro version with native RPM' ;;
 esac
 rpm -V go-rpm-macros || blocked 'installed macro files differ from their RPM; use a clean build environment'
@@ -48,7 +48,7 @@ mkdir -- "$work"
 mkdir -- "$work"/{SOURCES,SPECS,BUILD,BUILDROOT,RPMS,SRPMS}
 cp -- "$spec" "$work/SPECS/"
 cp -- "$fixture/$package/"*.zip "$work/SOURCES/"
-cp -- "$fixture/expected-provides.txt" "$fixture/expected-tests.txt" "$work/"
+cp -- "$fixture/expected-provides.txt" "$fixture/expected-requires.txt" "$fixture/expected-tests.txt" "$work/"
 rpm -q --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH} source=%{SOURCERPM}\n' go-rpm-macros > "$work/macros-rpm.txt"
 rpm -qf -- "$(command -v rpmbuild)" "$(command -v rpm2cpio)" "$(command -v go)" > "$work/tool-owners.txt"
 GO111MODULE=off go version > "$work/go-version.txt"
@@ -56,7 +56,7 @@ source_root=$(rpm --eval '%{go_sys_gopath}')
 license_root=$(rpm --eval '%{_defaultlicensedir}')
 [[ "$source_root" =~ ^/[A-Za-z0-9_./-]+$ && "$license_root" =~ ^/[A-Za-z0-9_./-]+$ ]] || fail 'expected installed Go and license path macros are unavailable'
 printf '%s\n' "$source_root" > "$work/go-source-root.txt"
-sha256sum "$work/SPECS/$package.spec" "$work/SOURCES/"*.zip "$work/expected-provides.txt" "$work/expected-tests.txt" > "$work/inputs.sha256"
+sha256sum "$work/SPECS/$package.spec" "$work/SOURCES/"*.zip "$work/expected-provides.txt" "$work/expected-requires.txt" "$work/expected-tests.txt" > "$work/inputs.sha256"
 
 # Do not use --nodeps, --nocheck, an alternate rpmdb, source --load macros, or
 # definitions that replace the generated Version/Release/BuildRequires.
@@ -75,12 +75,17 @@ rpm -qp --provides "$rpm_file" > "$work/provides-all.txt"
 grep '^go(' "$work/provides-all.txt" | sort > "$work/provides-go.txt"
 sort "$work/expected-provides.txt" > "$work/provides-expected.txt"
 diff -u "$work/provides-expected.txt" "$work/provides-go.txt"
+rpm -qp --requires "$rpm_file" > "$work/requires-all.txt"
+{ grep '^go(' "$work/requires-all.txt" || true; } | sort -u > "$work/requires-go.txt"
+awk '{ print "go(" $2 ")" }' "$work/expected-requires.txt" | sort -u > "$work/requires-expected.txt"
+diff -u "$work/requires-expected.txt" "$work/requires-go.txt"
 rpm -qpl "$rpm_file" > "$work/payload-files.txt"
 grep '/\.goipath$' "$work/payload-files.txt" | sort > "$work/markers-actual.txt"
 : > "$work/markers-expected.txt"
 
 index=0
 marker_count=0
+requires_count=0
 while read -r capability operator version extra; do
     [[ "$capability" =~ ^go\([A-Za-z0-9_./-]+\)$ && "$operator" == = && "$version" =~ ^[0-9.]+$ && -z "$extra" ]] || fail 'invalid expected Provides row'
     import_path=${capability#go(}
@@ -92,12 +97,16 @@ while read -r capability operator version extra; do
     marker="$source_root/$import_path/.goipath"
     printf '%s\n' "$marker" >> "$work/markers-expected.txt"
     rpm2cpio "$rpm_file" | cpio -i --to-stdout --quiet ".$marker" > "$work/marker-$index.actual"
+    # One version line, then one line for each import outside the package.
     printf 'version:%s\n' "$version" > "$work/marker-$index.expected"
+    awk -v package="$import_path" '$1 == package { print "requires:" $2 }' "$work/expected-requires.txt" | sort >> "$work/marker-$index.expected"
+    requires_count=$((requires_count + $(grep -c '^requires:' "$work/marker-$index.expected" || true)))
     cmp "$work/marker-$index.expected" "$work/marker-$index.actual"
     marker_count=$((marker_count + 1))
 done < "$work/provides-expected.txt"
 [[ $index == 5 ]] || fail 'expected five distinct library capabilities in this fixture'
 [[ $marker_count == 4 ]] || fail 'expected four generated markers in this fixture'
+[[ $requires_count == 2 ]] || fail 'expected two recorded imports in this fixture'
 sort -o "$work/markers-expected.txt" "$work/markers-expected.txt"
 diff -u "$work/markers-expected.txt" "$work/markers-actual.txt"
 
@@ -156,4 +165,4 @@ done < "$work/expected-tests.txt"
 [[ $count == 4 ]] || fail 'expected four fixture tests'
 sha256sum -c "$work/inputs.sha256" > "$work/inputs-unchanged.txt"
 sha256sum "$rpm_file" > "$work/binary-rpm.sha256"
-printf 'PASS: native build, five capabilities, four payload markers, licenses and tests verified.\nArtifacts: %s\n' "$work"
+printf 'PASS: native build, five capabilities, four payload markers with two requirements, licenses and tests verified.\nArtifacts: %s\n' "$work"

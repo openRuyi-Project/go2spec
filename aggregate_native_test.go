@@ -143,6 +143,9 @@ func TestAggregateNativeFixture(t *testing.T) {
 		"go(" + root + "/sub/leaf) = 0.4.0\n" +
 		"go(" + root + "/submarine) = 1.2.3\n"
 	aggregateWriteFile(t, filepath.Join(output, "expected-provides.txt"), []byte(provides))
+	// Each line is a package and an import that its marker must record.
+	requires := root + "/base " + root + "/sub\n" + root + "/sub/leaf " + root + "/sub\n"
+	aggregateWriteFile(t, filepath.Join(output, "expected-requires.txt"), []byte(requires))
 	aggregateWriteFile(t, filepath.Join(output, "expected-tests.txt"), []byte(strings.Join(testNames, "\n")+"\n"))
 	aggregateWriteFile(t, filepath.Join(output, "fixture-go-tests.log"), testOutput)
 	t.Logf("native RPM fixture prepared at %s; native build still requires tests/native-combine.sh", output)
